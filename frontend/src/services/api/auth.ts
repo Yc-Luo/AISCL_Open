@@ -4,10 +4,9 @@ import { LoginRequest, TokenResponse, User } from '../../types'
 
 export const authService = {
   async login(credentials: LoginRequest): Promise<TokenResponse> {
-    const response = await api.post<TokenResponse>(
-      API_ENDPOINTS.AUTH.LOGIN,
-      credentials
-    )
+    const response = credentials.role === 'student'
+      ? await api.post<TokenResponse>(API_ENDPOINTS.AUTH.STUDENT_LOGIN, { student_number: credentials.student_number })
+      : await api.post<TokenResponse>(API_ENDPOINTS.AUTH.LOGIN, credentials)
     return response.data
   },
 
@@ -17,9 +16,12 @@ export const authService = {
   },
 
   async logout(): Promise<void> {
-    await api.post(API_ENDPOINTS.AUTH.LOGOUT)
-    localStorage.removeItem('access_token')
-    localStorage.removeItem('refresh_token')
+    try {
+      await api.post(API_ENDPOINTS.AUTH.LOGOUT)
+    } finally {
+      localStorage.removeItem('access_token')
+      localStorage.removeItem('refresh_token')
+    }
   },
 
   async requestPasswordReset(email: string): Promise<void> {

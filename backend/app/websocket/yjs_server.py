@@ -6,7 +6,7 @@ from typing import Dict, Tuple
 from anyio import CancelScope
 from fastapi import WebSocket, WebSocketDisconnect, Query, status
 
-from app.services.auth_service import verify_token
+from app.services.auth_service import authenticate_access_token
 from app.services.room_mapping_service import room_access_lock, validate_room_access
 from app.services.collaboration_service import collaboration_service
 
@@ -215,18 +215,13 @@ async def websocket_endpoint(websocket: WebSocket, room_name: str, token: str = 
         return
 
     try:
-        payload = verify_token(token, token_type="access")
-        if not payload:
+        user = await authenticate_access_token(token)
+        if not user:
             logger.warning("Invalid token for room: %s", room_name)
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
 
-        user_id = payload.get("sub")
-        if not user_id:
-            logger.warning("Token missing user_id for room: %s", room_name)
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-            return
-
+        user_id = str(user.id)
         logger.info("User %s authenticated for room: %s", user_id, room_name)
     except Exception as e:
         logger.error("Authentication error for room %s: %s", room_name, str(e))

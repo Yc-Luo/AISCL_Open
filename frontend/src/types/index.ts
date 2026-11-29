@@ -13,12 +13,9 @@ export interface User {
   created_at: string
 }
 
-export interface LoginRequest {
-  email?: string
-  username?: string
-  phone?: string
-  password: string
-}
+export type LoginRequest =
+  | { role: 'student'; student_number: string }
+  | { role: 'teacher' | 'admin'; email: string; username: string; phone: string; password: string }
 
 export interface TokenResponse {
   access_token: string

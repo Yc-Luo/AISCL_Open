@@ -1,11 +1,13 @@
 """Course (class) management API routes."""
 
+import logging
 import secrets
 from datetime import datetime
 from typing import List, Optional
 
 from beanie import PydanticObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pymongo.errors import DuplicateKeyError
 
 from app.api.v1.auth import get_current_user
 from app.repositories.course import Course
@@ -30,7 +32,7 @@ from app.core.schemas.learning_design import (
     LearningDesignModelsResponse,
     LearningDesignResponse,
 )
-from app.services.auth_service import get_password_hash
+from app.core.student_number import normalize_student_number
 from app.services.course_model_service import (
     CourseModelUnavailable,
     list_course_model_choices,
@@ -490,6 +492,7 @@ async def get_course_students(
                     "id": str(student.id),
                     "username": student.username,
                     "email": student.email,
+                    "student_number": student.student_number,
                     "avatar_url": student.avatar_url,
                 }
             )
@@ -526,6 +529,8 @@ async def add_student_to_course(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Student not found",
         )
+    if not student.student_number:
+        raise HTTPException(status_code=400, detail="请先使用学号导入学生。")
 
     if student.class_id and student.class_id != str(course.id):
         raise HTTPException(
@@ -569,141 +574,75 @@ async def bulk_import_students_to_course(
             detail="Only course owner can import students",
         )
 
-    from app.repositories.user import User as UserModel
-
     results: list[CourseStudentImportRowResult] = []
-    created_count = 0
-    linked_count = 0
-    skipped_count = 0
-    failed_count = 0
-    seen_accounts: set[str] = set()
-    course_changed = False
+    seen_numbers: set[str] = set()
+    member_ids = set(course.students)
+    added_ids: list[str] = []
+    course_id = str(course.id)
+    counts = dict.fromkeys(("created", "linked", "skipped", "failed"), 0)
 
-    for row_index, item in enumerate(import_data.students, start=1):
-        email = str(item.email).strip()
+    for row, item in enumerate(import_data.students, start=1):
         username = item.username.strip()
-        password = item.password or import_data.default_password
-
-        if not email:
-            failed_count += 1
-            results.append(
-                CourseStudentImportRowResult(
-                    row=row_index,
-                    username=username,
-                    email=email,
-                    status="failed",
-                    message="账号不能为空",
-                )
-            )
-            continue
-
-        account_key = email.lower()
-        if account_key in seen_accounts:
-            skipped_count += 1
-            results.append(
-                CourseStudentImportRowResult(
-                    row=row_index,
-                    username=username,
-                    email=email,
-                    status="skipped",
-                    message="同一批次中账号重复，已跳过",
-                )
-            )
-            continue
-        seen_accounts.add(account_key)
-
+        number = item.student_number.strip()
+        user_id = None
         try:
-            user = await UserModel.find_one(UserModel.email == email)
-
-            if user and user.role != "student":
-                failed_count += 1
-                results.append(
-                    CourseStudentImportRowResult(
-                        row=row_index,
-                        username=username,
-                        email=email,
-                        status="failed",
-                        message=f"该账号已属于 {user.role} 角色，不能导入为学生",
-                        user_id=str(user.id),
-                    )
-                )
-                continue
-
-            if user and user.class_id and user.class_id != str(course.id):
-                failed_count += 1
-                results.append(
-                    CourseStudentImportRowResult(
-                        row=row_index,
-                        username=username,
-                        email=email,
-                        status="failed",
-                        message="该学生已属于其他班级",
-                        user_id=str(user.id),
-                    )
-                )
-                continue
-
-            if not user:
-                user = UserModel(
-                    username=username,
-                    email=email,
-                    password_hash=get_password_hash(password),
-                    role="student",
-                    class_id=str(course.id),
-                )
-                await user.insert()
-                created_count += 1
-                row_status = "created"
-                row_message = "已创建学生账号并加入班级"
+            number = normalize_student_number(number)
+            if not username:
+                raise ValueError
+        except ValueError:
+            outcome, message = "failed", "请填写姓名和有效学号（1–40 位字母、数字、- 或 _）"
+        else:
+            if number in seen_numbers:
+                outcome, message = "skipped", "同一批次学号重复，已跳过"
             else:
-                if not user.class_id:
-                    user.class_id = str(course.id)
-                    await user.save()
-                linked_count += 1
-                row_status = "linked"
-                row_message = "学生账号已存在，已关联到当前班级"
+                seen_numbers.add(number)
+                try:
+                    user = await User.find_one(User.student_number == number)
+                    if user and (user.role != "student" or (user.class_id and user.class_id != course_id)):
+                        outcome, message = "failed", "该学号已使用，无法加入本班"
+                    elif user and (not user.is_active or user.is_banned):
+                        outcome, message = "failed", "该学生账号不可用"
+                    elif user and user.class_id == course_id and str(user.id) in member_ids:
+                        outcome, message, user_id = "skipped", "学生已在本班", str(user.id)
+                    else:
+                        if user is None:
+                            user = await User(
+                                username=username, email="", password_hash="", role="student",
+                                student_number=number, class_id=course_id,
+                            ).insert()
+                            outcome, message = "created", "已导入，可以使用学号登录"
+                        else:
+                            if user.class_id != course_id:
+                                result = await User.find_one({"_id": user.id, "class_id": None}).update(
+                                    {"$set": {"class_id": course_id, "updated_at": datetime.utcnow()}},
+                                )
+                                if not result.modified_count:
+                                    raise DuplicateKeyError("Student enrollment was claimed concurrently")
+                            outcome, message = "linked", "已加入本班，可以使用学号登录"
+                        user_id = str(user.id)
+                        added_ids.append(user_id)
+                        member_ids.add(user_id)
+                except DuplicateKeyError:
+                    outcome, message = "failed", "该学号已被使用，请刷新名单后重试"
+                except Exception:
+                    logging.getLogger(__name__).exception("Student import row could not be saved")
+                    outcome, message = "failed", "导入未完成，请稍后重试"
+        counts[outcome] += 1
+        results.append(CourseStudentImportRowResult(
+            row=row, username=username, student_number=number, status=outcome, message=message, user_id=user_id,
+        ))
 
-            user_id = str(user.id)
-            if user_id not in course.students:
-                course.students.append(user_id)
-                course_changed = True
-            elif row_status == "linked":
-                skipped_count += 1
-                linked_count -= 1
-                row_status = "skipped"
-                row_message = "学生已在当前班级中"
-
-            results.append(
-                CourseStudentImportRowResult(
-                    row=row_index,
-                    username=username,
-                    email=email,
-                    status=row_status,
-                    message=row_message,
-                    user_id=user_id,
-                )
-            )
-        except Exception as exc:  # noqa: BLE001
-            failed_count += 1
-            results.append(
-                CourseStudentImportRowResult(
-                    row=row_index,
-                    username=username,
-                    email=email,
-                    status="failed",
-                    message=f"导入失败：{exc}",
-                )
-            )
-
-    if course_changed:
-        course.updated_at = datetime.utcnow()
-        await course.save_changes()
+    if added_ids:
+        await course.update({
+            "$addToSet": {"students": {"$each": added_ids}},
+            "$set": {"updated_at": datetime.utcnow()},
+        })
 
     return CourseStudentImportResponse(
-        created_count=created_count,
-        linked_count=linked_count,
-        skipped_count=skipped_count,
-        failed_count=failed_count,
+        created_count=counts["created"],
+        linked_count=counts["linked"],
+        skipped_count=counts["skipped"],
+        failed_count=counts["failed"],
         results=results,
     )
 

@@ -1,11 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { LogIn, Plus, Users, X } from 'lucide-react'
+import { LogOut, Plus, Users, X } from 'lucide-react'
 import { projectService, ProjectListResponse } from '../../services/api/project'
 import { Course, courseService } from '../../services/api/course'
 import { useAuthStore } from '../../stores/authStore'
+import ConfirmDialog from '../../components/ui/confirm-dialog'
+import { ROUTES } from '../../config/routes'
 
-type GroupAction = 'join-course' | 'create-group' | 'join-group'
+type GroupAction = 'create-group' | 'join-group'
 
 export default function ProjectList() {
   const user = useAuthStore((state) => state.user)
@@ -17,15 +19,17 @@ function AccountProjectList() {
   const [courses, setCourses] = useState<Course[]>([])
   const [loading, setLoading] = useState(true)
   const [actionLoading, setActionLoading] = useState(false)
-  const [courseInviteCode, setCourseInviteCode] = useState('')
   const [selectedCourseId, setSelectedCourseId] = useState('')
   const [projectName, setProjectName] = useState('新小组')
   const [groupCode, setGroupCode] = useState('')
   const [notice, setNotice] = useState<string | null>(null)
   const [activeAction, setActiveAction] = useState<GroupAction | null>(null)
   const [reload, setReload] = useState(0)
+  const [logoutOpen, setLogoutOpen] = useState(false)
+  const [loggingOut, setLoggingOut] = useState(false)
   const navigate = useNavigate()
   const user = useAuthStore((state) => state.user)
+  const logout = useAuthStore((state) => state.logout)
   const mounted = useRef(false)
   useLayoutEffect(() => {
     mounted.current = true
@@ -70,27 +74,9 @@ function AccountProjectList() {
     return () => { cancelled = true }
   }, [user?.role, reload])
 
-  const handleJoinCourse = async () => {
-    if (!courseInviteCode.trim()) return
-    setActionLoading(true)
-    setNotice(null)
-    try {
-      await courseService.joinCourse(courseInviteCode)
-      if (!isCurrentAccount()) return
-      setCourseInviteCode('')
-      setReload((previous) => previous + 1)
-      setActiveAction(null)
-      setNotice('已加入课程，可以创建或加入该课程下的小组。')
-    } catch (error: any) {
-      setNotice(error.response?.data?.detail || '加入课程失败，请检查邀请码。')
-    } finally {
-      setActionLoading(false)
-    }
-  }
-
   const handleCreateProject = async () => {
     if (user?.role === 'student' && !selectedCourseId) {
-      setNotice('请先通过课程邀请码加入课程，再创建小组。')
+      setNotice('请选择所属班级后再创建小组。')
       return
     }
     setActionLoading(true)
@@ -133,12 +119,7 @@ function AccountProjectList() {
   const getLearningMemberCount = (project: any) =>
     project.members.filter((member: any) => member.user_id !== project.owner_id || member.user_id === user?.id).length
 
-  const actionTitle =
-    activeAction === 'join-course'
-      ? '加入课程'
-      : activeAction === 'create-group'
-        ? '创建课程小组'
-        : '加入已有小组'
+  const actionTitle = activeAction === 'create-group' ? '创建课程小组' : '加入已有小组'
 
   if (loading) {
     return (
@@ -152,17 +133,14 @@ function AccountProjectList() {
     <div className="h-[100dvh] overflow-y-auto bg-gray-50 p-4 sm:p-8">
       <div className="max-w-6xl mx-auto">
         <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <h1 className="text-2xl font-bold">我的小组</h1>
+          <div className="min-w-0">
+            <h1 className="text-2xl font-bold">我的小组</h1>
+            {courses.length > 0 && <p className="mt-1 break-words text-sm text-slate-600">
+              班级：{courses.map(course => course.name).join('、')}
+            </p>}
+          </div>
           {user?.role === 'student' && (
             <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => setActiveAction('join-course')}
-                className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-700 shadow-sm hover:border-slate-300 hover:bg-slate-50"
-              >
-                <LogIn className="h-4 w-4" />
-                加入课程
-              </button>
               <button
                 type="button"
                 onClick={() => setActiveAction('create-group')}
@@ -180,6 +158,10 @@ function AccountProjectList() {
               >
                 <Users className="h-4 w-4" />
                 加入小组
+              </button>
+              <button type="button" onClick={() => setLogoutOpen(true)}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100">
+                <LogOut className="h-4 w-4" aria-hidden="true" /> 退出登录
               </button>
             </div>
           )}
@@ -250,6 +232,18 @@ function AccountProjectList() {
         )}
       </div>
 
+      <ConfirmDialog open={logoutOpen} onOpenChange={setLogoutOpen} loading={loggingOut}
+        title="退出登录？" description="退出后将返回登录页。" confirmLabel="确认退出"
+        onConfirm={async () => {
+          setLoggingOut(true)
+          try {
+            await logout()
+            navigate(ROUTES.LOGIN, { replace: true })
+          } finally {
+            setLoggingOut(false)
+          }
+        }} />
+
       {activeAction && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/40 px-3 py-4 sm:items-center">
           <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl" role="dialog" aria-modal="true" aria-label={actionTitle}>
@@ -257,7 +251,6 @@ function AccountProjectList() {
               <div>
                 <h2 className="text-lg font-bold text-slate-900">{actionTitle}</h2>
                 <p className="mt-1 text-sm leading-5 text-slate-500">
-                  {activeAction === 'join-course' && '输入教师提供的课程邀请码，加入后才能创建或加入课程小组。'}
                   {activeAction === 'create-group' && '创建后系统会生成小组码，同班同学可凭小组码加入。'}
                   {activeAction === 'join-group' && '选择课程并输入同学提供的小组码，加入后会显示在列表中。'}
                 </p>
@@ -271,25 +264,6 @@ function AccountProjectList() {
                 <X className="h-5 w-5" />
               </button>
             </div>
-
-            {activeAction === 'join-course' && (
-              <div className="space-y-3">
-                <input
-                  value={courseInviteCode}
-                  onChange={(event) => setCourseInviteCode(event.target.value.toUpperCase())}
-                  placeholder="课程邀请码"
-                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-indigo-300 focus:ring-2 focus:ring-indigo-100"
-                />
-                <button
-                  type="button"
-                  onClick={handleJoinCourse}
-                  disabled={actionLoading || !courseInviteCode.trim()}
-                  className="w-full rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
-                >
-                  {actionLoading ? '加入中...' : '加入课程'}
-                </button>
-              </div>
-            )}
 
             {activeAction === 'create-group' && (
               <div className="space-y-3">

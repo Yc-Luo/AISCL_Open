@@ -1,6 +1,6 @@
 """Authentication schemas."""
 
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, EmailStr, Field
 
@@ -11,7 +11,14 @@ class LoginRequest(BaseModel):
     email: Optional[str] = None
     username: Optional[str] = None
     phone: Optional[str] = None
+    role: Optional[Literal["teacher", "admin"]] = None
     password: str
+
+
+class StudentLoginRequest(BaseModel):
+    """Passwordless sign-in for an existing, enrolled student."""
+
+    student_number: str = Field(..., min_length=1, max_length=80)
 
 
 class RegisterRequest(BaseModel):

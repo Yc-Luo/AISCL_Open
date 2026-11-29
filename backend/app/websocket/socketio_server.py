@@ -6,7 +6,7 @@ from socketio import AsyncServer, ASGIApp
 from socketio.exceptions import ConnectionRefusedError
 
 from app.core.config import settings
-from app.services.auth_service import verify_token
+from app.services.auth_service import authenticate_access_token
 from app.services.room_mapping_service import room_access_lock, validate_room_access
 from app.websocket.handlers.collaboration_handler import unload_resources
 
@@ -95,12 +95,8 @@ async def authenticate_socket(auth: Optional[dict]) -> Optional[str]:
         return None
 
     token = auth["token"]
-    payload = verify_token(token, token_type="access")
-    if not payload:
-        return None
-
-    user_id = payload.get("sub")
-    return user_id
+    user = await authenticate_access_token(token) if isinstance(token, str) else None
+    return str(user.id) if user else None
 
 
 def _payload_size_chars(payload: Any) -> int:

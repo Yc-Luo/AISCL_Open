@@ -90,15 +90,13 @@ class CourseStudentImportItem(BaseModel):
     """One student row for teacher-side batch import."""
 
     username: str = Field(..., min_length=1, max_length=50)
-    email: str = Field(..., min_length=3, max_length=254)
-    password: Optional[str] = Field(None, min_length=6)
+    student_number: str = Field(..., min_length=1, max_length=80)
 
 
 class CourseStudentImportRequest(BaseModel):
     """Batch student import request."""
 
     students: List[CourseStudentImportItem] = Field(..., min_length=1, max_length=500)
-    default_password: str = Field(default="Password123!", min_length=6)
 
 
 class CourseStudentImportRowResult(BaseModel):
@@ -106,7 +104,7 @@ class CourseStudentImportRowResult(BaseModel):
 
     row: int
     username: str
-    email: str
+    student_number: str
     status: str
     message: str
     user_id: Optional[str] = None

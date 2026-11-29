@@ -4,11 +4,10 @@ import {
     Users,
     UserPlus,
     Search,
-    Mail,
+    Hash,
     BookOpen,
     Trash2,
     X,
-    UserCheck,
     Loader2,
     Download,
     Upload,
@@ -25,54 +24,10 @@ import {
     DialogDescription,
     ConfirmDialog
 } from '../../../ui';
-import { courseService, Course, Student, StudentImportItem } from '../../../../services/api/course';
+import { courseService, Course, Student } from '../../../../services/api/course';
 import { projectService } from '../../../../services/api/project';
-import { userService } from '../../../../services/api/user';
-import { Project, User } from '../../../../types';
-
-const parseCsvLine = (line: string): string[] => {
-    const cells: string[] = [];
-    let current = '';
-    let inQuotes = false;
-
-    for (let i = 0; i < line.length; i++) {
-        const char = line[i];
-        const next = line[i + 1];
-
-        if (char === '"' && inQuotes && next === '"') {
-            current += '"';
-            i += 1;
-        } else if (char === '"') {
-            inQuotes = !inQuotes;
-        } else if (char === ',' && !inQuotes) {
-            cells.push(current.trim());
-            current = '';
-        } else {
-            current += char;
-        }
-    }
-    cells.push(current.trim());
-    return cells;
-};
-
-const parseStudentCsv = (text: string): StudentImportItem[] => {
-    const lines = text
-        .replace(/^\uFEFF/, '')
-        .split(/\r?\n/)
-        .map(line => line.trim())
-        .filter(Boolean);
-
-    const rows = lines[0]?.includes('账号') || lines[0]?.includes('邮箱') ? lines.slice(1) : lines;
-    return rows
-        .map(parseCsvLine)
-        .filter(cells => cells.length >= 2)
-        .map(([username, email, password]) => ({
-            username,
-            email,
-            password: password || undefined
-        }))
-        .filter(item => item.username && item.email);
-};
+import { Project } from '../../../../types';
+import { parseStudentCsv, studentCsvTemplate } from './studentRosterCsv';
 
 export default function StudentList() {
     const [searchParams, setSearchParams] = useSearchParams();
@@ -92,11 +47,11 @@ export default function StudentList() {
 
     // Import Dialog State
     const [isImportOpen, setIsImportOpen] = useState(false);
-    const [importTab, setImportTab] = useState<'search' | 'bulk'>('search');
-    const [allUsers, setAllUsers] = useState<User[]>([]);
-    const [userSearch, setUserSearch] = useState('');
-    const [fetchingUsers, setFetchingUsers] = useState(false);
-    const [importingId, setImportingId] = useState<string | null>(null);
+    const [importTab, setImportTab] = useState<'single' | 'bulk'>('single');
+    const [studentName, setStudentName] = useState('');
+    const [studentNumber, setStudentNumber] = useState('');
+    const [singleImporting, setSingleImporting] = useState(false);
+    const [singleResult, setSingleResult] = useState<{ message: string; error: boolean }>();
 
     // Bulk Import State
     const fileInputRef = useRef<HTMLInputElement>(null);
@@ -185,44 +140,43 @@ export default function StudentList() {
         }
     };
 
-    const handleOpenImport = async () => {
+    const handleOpenImport = () => {
         if (!selectedCourseId) return;
         setIsImportOpen(true);
-        setImportTab('search');
+        setImportTab('single');
+        setStudentName('');
+        setStudentNumber('');
+        setSingleResult(undefined);
         setBulkFile(null);
         setBulkStatus('idle');
         setBulkLogs([]);
-        try {
-            setFetchingUsers(true);
-            const users = await userService.searchUsers({ role: 'student' });
-            setAllUsers(users);
-        } catch (error) {
-            console.error('Failed to fetch users:', error);
-        } finally {
-            setFetchingUsers(false);
-        }
     };
 
-    const handleImportOne = async (studentId: string) => {
-        if (!selectedCourseId) return;
+    const handleImportOne = async () => {
+        if (!selectedCourseId || singleImporting || !studentName.trim() || !studentNumber.trim()) return;
         try {
-            setImportingId(studentId);
-            await courseService.addStudentToCourse(selectedCourseId, studentId);
-            await fetchStudents();
-            setNotice({ type: 'success', message: '学生已导入当前班级。' });
+            setSingleImporting(true);
+            setSingleResult(undefined);
+            const { results: [row] } = await courseService.bulkImportStudents(selectedCourseId, {
+                students: [{ username: studentName.trim(), student_number: studentNumber.trim() }],
+            });
+            setSingleResult({ message: row.message, error: row.status === 'failed' });
+            if (row.status !== 'failed') {
+                setStudentName('');
+                setStudentNumber('');
+                await fetchStudents();
+            }
         } catch (error) {
             console.error('Import failed:', error);
-            setNotice({ type: 'error', message: '导入失败，可能学生已在班级中。' });
+            setSingleResult({ message: '未能导入学生，请稍后重试。', error: true });
         } finally {
-            setImportingId(null);
+            setSingleImporting(false);
         }
     };
 
     // CSV Template Download
     const downloadTemplate = () => {
-        const header = "用户名,账号,初始密码\n";
-        const content = "张三,zhangsan@example.com,Password123!\n李四,lisi@example.com,Password123!";
-        const blob = new Blob(["\uFEFF" + header + content], { type: 'text/csv;charset=utf-8;' });
+        const blob = new Blob([studentCsvTemplate], { type: 'text/csv;charset=utf-8;' });
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
@@ -230,6 +184,7 @@ export default function StudentList() {
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
 
     // Bulk Import Processing
@@ -253,8 +208,7 @@ export default function StudentList() {
             setBulkLogs(prev => [...prev, `共找到 ${rows.length} 条记录，正在提交到服务器批量处理...`]);
 
             const result = await courseService.bulkImportStudents(selectedCourseId, {
-                students: rows,
-                default_password: 'Password123!'
+                students: rows
             });
             setBulkProgress({ total: rows.length, current: rows.length });
             setBulkLogs(prev => [
@@ -271,16 +225,9 @@ export default function StudentList() {
         }
     };
 
-    const importFilteredUsers = allUsers.filter(u =>
-        (u.username.toLowerCase().includes(userSearch.toLowerCase()) ||
-            u.email.toLowerCase().includes(userSearch.toLowerCase())) &&
-        (!u.class_id || u.class_id === selectedCourseId) &&
-        !students.some(s => s.id === u.id)
-    );
-
     const filteredStudents = students.filter(student =>
         student.username.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        student.email.toLowerCase().includes(searchQuery.toLowerCase())
+        student.student_number?.toLowerCase().includes(searchQuery.toLowerCase())
     );
 
     if (loading && courses.length === 0) {
@@ -381,7 +328,7 @@ export default function StudentList() {
                     <div className="relative flex-1">
                             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                         <Input
-                            placeholder="搜索当前班级中的学生姓名、账号或 ID..."
+                            placeholder="搜索本班姓名或学号"
                             value={searchQuery}
                             onChange={(e) => setSearchQuery(e.target.value)}
                             className="pl-9 bg-slate-50 border-none focus:bg-white focus:ring-2 focus:ring-indigo-500 transition-all rounded-xl"
@@ -402,7 +349,7 @@ export default function StudentList() {
                                 <thead className="bg-slate-50/50">
                                     <tr>
                                         <th className="px-6 py-4 text-xs font-bold text-slate-500 uppercase tracking-widest">学生信息</th>
-                                        <th className="px-6 py-4 text-xs font-bold text-slate-500 uppercase tracking-widest">登录账号</th>
+                                        <th className="px-6 py-4 text-xs font-bold text-slate-500 uppercase tracking-widest">学号</th>
                                         <th className="px-6 py-4 text-xs font-bold text-slate-500 uppercase tracking-widest">学习状态</th>
                                         <th className="px-6 py-4 text-xs font-bold text-slate-500 uppercase tracking-widest text-right">操作</th>
                                     </tr>
@@ -427,8 +374,8 @@ export default function StudentList() {
                                             </td>
                                             <td className="px-6 py-5">
                                                 <div className="flex items-center gap-2 text-sm text-slate-600 font-medium">
-                                                    <Mail className="w-4 h-4 text-slate-400" />
-                                                    {student.email}
+                                                    <Hash className="w-4 h-4 text-slate-400" />
+                                                    {student.student_number || '未登记学号'}
                                                 </div>
                                             </td>
                                             <td className="px-6 py-5">
@@ -481,70 +428,46 @@ export default function StudentList() {
                         {/* Tabs */}
                         <div className="flex gap-6 mt-8">
                             <button
-                                onClick={() => setImportTab('search')}
-                                className={`pb-2 text-sm font-bold transition-all border-b-2 ${importTab === 'search' ? 'border-white text-white' : 'border-transparent text-indigo-300 hover:text-white'}`}
+                                onClick={() => setImportTab('single')}
+                                aria-pressed={importTab === 'single'}
+                                disabled={bulkStatus === 'processing' || singleImporting}
+                                className={`pb-2 text-sm font-bold transition-all border-b-2 ${importTab === 'single' ? 'border-white text-white' : 'border-transparent text-indigo-300 hover:text-white'}`}
                             >
-                                精确查找导入
+                                录入一名学生
                             </button>
                             <button
                                 onClick={() => setImportTab('bulk')}
+                                aria-pressed={importTab === 'bulk'}
+                                disabled={bulkStatus === 'processing' || singleImporting}
                                 className={`pb-2 text-sm font-bold transition-all border-b-2 ${importTab === 'bulk' ? 'border-white text-white' : 'border-transparent text-indigo-300 hover:text-white'}`}
                             >
-                                模版批量导入
+                                CSV 批量导入
                             </button>
                         </div>
                     </div>
 
                     <div className="p-5 sm:p-8">
-                        {importTab === 'search' ? (
-                            <div className="space-y-6">
-                                <div className="relative">
-                                    <Search className="w-5 h-5 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2" />
-                                    <Input
-                                        placeholder="搜索全校学生姓名、账号..."
-                                        value={userSearch}
-                                        onChange={e => setUserSearch(e.target.value)}
-                                        className="pl-12 h-14 bg-slate-50 border-none rounded-2xl focus:bg-white focus:ring-2 focus:ring-indigo-500 transition-all text-lg"
-                                    />
-                                </div>
-
-                                <div className="max-h-[350px] overflow-y-auto pr-2 space-y-3 custom-scrollbar">
-                                    {fetchingUsers ? (
-                                        <div className="flex flex-col items-center justify-center py-20">
-                                            <Loader2 className="w-10 h-10 text-indigo-500 animate-spin mb-4" />
-                                            <p className="text-sm font-bold text-slate-400">正在检索用户池...</p>
-                                        </div>
-                                    ) : importFilteredUsers.length > 0 ? (
-                                        importFilteredUsers.map(user => (
-                                            <div key={user.id} className="flex flex-col gap-3 rounded-2xl border border-slate-100 bg-white p-4 transition-all hover:border-indigo-200 hover:shadow-sm sm:flex-row sm:items-center sm:justify-between group">
-                                                <div className="flex min-w-0 items-center gap-4">
-                                                    <div className="w-12 h-12 bg-slate-50 rounded-xl flex items-center justify-center text-indigo-600 font-bold border border-slate-100">
-                                                        {user.username[0].toUpperCase()}
-                                                    </div>
-                                                    <div>
-                                                        <p className="font-bold text-slate-900">{user.username}</p>
-                                                        <p className="text-xs text-slate-400 font-medium">{user.email}</p>
-                                                    </div>
-                                                </div>
-                                                <Button
-                                                    size="sm"
-                                                    disabled={importingId === user.id}
-                                                    onClick={() => handleImportOne(user.id)}
-                                                    className={`${importingId === user.id ? 'bg-slate-100' : 'bg-slate-900 hover:bg-black'} text-white rounded-xl gap-2 h-10 px-4`}
-                                                >
-                                                    {importingId === user.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserCheck className="w-4 h-4" />}
-                                                    {importingId === user.id ? '加入中...' : '导入'}
-                                                </Button>
-                                            </div>
-                                        ))
-                                    ) : (
-                                        <div className="text-center py-20 bg-slate-50/50 rounded-3xl border border-dashed border-slate-200">
-                                            <Users className="w-12 h-12 text-slate-200 mx-auto mb-4" />
-                                            <p className="text-slate-400 font-bold">未找到符合条件的学生</p>
-                                        </div>
-                                    )}
-                                </div>
-                            </div>
+                        {importTab === 'single' ? (
+                            <form className="space-y-4" onSubmit={event => { event.preventDefault(); void handleImportOne(); }}>
+                                <label className="grid gap-1 text-sm font-medium">
+                                    学号
+                                    <Input value={studentNumber} required maxLength={80} autoCapitalize="off"
+                                        onChange={event => setStudentNumber(event.target.value)} />
+                                </label>
+                                <label className="grid gap-1 text-sm font-medium">
+                                    姓名
+                                    <Input value={studentName} required maxLength={50}
+                                        onChange={event => setStudentName(event.target.value)} />
+                                </label>
+                                {singleResult && <p role={singleResult.error ? 'alert' : 'status'}
+                                    className={singleResult.error ? 'text-sm text-red-700' : 'text-sm text-emerald-700'}>
+                                    {singleResult.message}
+                                </p>}
+                                <Button type="submit" className="gap-2" disabled={singleImporting || !studentName.trim() || !studentNumber.trim()}>
+                                    {singleImporting ? <Loader2 size={16} className="animate-spin" /> : <UserPlus size={16} />}
+                                    {singleImporting ? '导入中…' : '导入本班'}
+                                </Button>
+                            </form>
                         ) : (
                             <div className="space-y-8">
                                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -556,7 +479,7 @@ export default function StudentList() {
                                             <Download className="w-6 h-6 text-indigo-600" />
                                         </div>
                                         <h4 className="mt-4 font-bold text-slate-900">1. 下载模版</h4>
-                                        <p className="text-xs text-slate-400 mt-1">下载 CSV 格式模版并按格式填写学生信息。</p>
+                                        <p className="text-xs text-slate-500 mt-1">学号须保留前导零。用表格软件编辑时，将学号列设为文本。</p>
                                     </div>
                                     <div
                                         onClick={() => fileInputRef.current?.click()}
@@ -641,7 +564,7 @@ export default function StudentList() {
                             {selectedStudent.username[0].toUpperCase()}
                         </div>
                         <h3 className="text-2xl font-black text-slate-900">{selectedStudent.username}</h3>
-                        <p className="text-sm font-medium text-slate-400 mt-1">{selectedStudent.email}</p>
+                        <p className="text-sm font-medium text-slate-400 mt-1">{selectedStudent.student_number || '未登记学号'}</p>
                         <div className="mt-6 flex gap-2">
                             <Badge className="bg-indigo-50 text-indigo-700 border-none px-3 py-1">活跃学习者</Badge>
                             <Badge className="bg-emerald-50 text-emerald-700 border-none px-3 py-1">数据同步中</Badge>

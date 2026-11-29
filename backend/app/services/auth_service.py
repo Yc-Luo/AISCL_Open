@@ -5,6 +5,7 @@ import hashlib
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Optional
+from uuid import uuid4
 
 from bson import ObjectId
 from jose import JWTError, jwt
@@ -12,6 +13,7 @@ from passlib.context import CryptContext
 
 from app.core.config import settings
 from app.core.db.mongodb import mongodb
+from app.core.student_number import normalize_student_number
 
 # Use pbkdf2_sha256 instead of bcrypt for better compatibility with Python 3.13+
 pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
@@ -47,7 +49,7 @@ def create_refresh_token(data: dict) -> str:
     """Create a JWT refresh token."""
     to_encode = data.copy()
     expire = datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
-    to_encode.update({"exp": expire, "type": "refresh"})
+    to_encode.update({"exp": expire, "type": "refresh", "jti": uuid4().hex})
     encoded_jwt = jwt.encode(
         to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM
     )
@@ -82,8 +84,9 @@ async def authenticate_user(
     username: Optional[str] = None,
     phone: Optional[str] = None,
     password: str = "",
+    role: Optional[str] = None,
 ) -> Optional["User"]:
-    """Authenticate a user by email/username/phone and password."""
+    """Authenticate staff by the selected role, account and password."""
     conditions = []
     if email:
         conditions.append({"email": email.strip()})
@@ -92,9 +95,9 @@ async def authenticate_user(
     if phone:
         conditions.append({"phone": phone.strip()})
 
-    if not conditions:
+    if not conditions or not password or role not in {None, "teacher", "admin"}:
         return None
-    query = conditions[0] if len(conditions) == 1 else {"$or": conditions}
+    query = {"$or": conditions, "role": role or {"$in": ["teacher", "admin"]}}
 
     users = mongodb.get_database()["users"]
     user_doc = await asyncio.wait_for(users.find_one(query), timeout=5)
@@ -102,29 +105,59 @@ async def authenticate_user(
         return None
 
     password_hash = user_doc.get("password_hash", "")
-    if not verify_password(password, password_hash):
+    if not password_hash or not verify_password(password, password_hash):
         return None
 
     if not user_doc.get("is_active", True) or user_doc.get("is_banned", False):
         return None
 
-    return SimpleNamespace(
-        id=user_doc["_id"],
-        username=user_doc.get("username"),
-        email=user_doc.get("email"),
-        phone=user_doc.get("phone"),
-        password_hash=password_hash,
-        role=user_doc.get("role"),
-        avatar_url=user_doc.get("avatar_url"),
-        settings=user_doc.get("settings", {}),
-        teacher_tags=user_doc.get("teacher_tags", []),
-        config_permissions=user_doc.get("config_permissions"),
-        is_active=user_doc.get("is_active", True),
-        is_banned=user_doc.get("is_banned", False),
-        class_id=user_doc.get("class_id"),
-        created_at=user_doc.get("created_at"),
-        updated_at=user_doc.get("updated_at"),
-    )
+    return _deserialize_user(user_doc)
+
+
+async def student_has_enrollment(user) -> bool:
+    """Require both sides of the imported class enrollment."""
+    if not user.student_number or not user.class_id or not ObjectId.is_valid(user.class_id):
+        return False
+    courses = mongodb.get_database()["courses"]
+    return await asyncio.wait_for(courses.find_one(
+        {"_id": ObjectId(user.class_id), "students": str(user.id)}, {"_id": 1},
+    ), timeout=5) is not None
+
+
+async def authenticate_student(student_number: str) -> Optional[SimpleNamespace]:
+    try:
+        number = normalize_student_number(student_number)
+    except ValueError:
+        return None
+    users = mongodb.get_database()["users"]
+    row = await asyncio.wait_for(users.find_one(
+        {"role": "student", "student_number": number, "is_active": True, "is_banned": {"$ne": True}},
+    ), timeout=5)
+    if not row:
+        return None
+    user = _deserialize_user(row)
+    return user if await student_has_enrollment(user) else None
+
+
+async def is_valid_session(user, claims: dict) -> bool:
+    if not user or not user.is_active or user.is_banned:
+        return False
+    if user.role == "student":
+        return (
+            settings.STUDENT_NUMBER_LOGIN_ENABLED
+            and bool(user.class_id)
+            and claims.get("student_class_id") == user.class_id
+            and await student_has_enrollment(user)
+        )
+    return user.role in {"teacher", "admin"} and "student_class_id" not in claims
+
+
+async def authenticate_access_token(token: str) -> Optional[SimpleNamespace]:
+    payload = verify_token(token, token_type="access")
+    if not payload or not payload.get("sub"):
+        return None
+    user = await get_user_by_id(payload["sub"])
+    return user if await is_valid_session(user, payload) else None
 
 
 async def save_refresh_token(user_id: str, token_hash: str) -> "RefreshToken":
@@ -155,6 +188,10 @@ async def get_user_by_id(user_id: str) -> Optional[SimpleNamespace]:
     if not user_doc:
         return None
 
+    return _deserialize_user(user_doc)
+
+
+def _deserialize_user(user_doc: dict) -> SimpleNamespace:
     return SimpleNamespace(
         id=user_doc["_id"],
         username=user_doc.get("username"),
@@ -169,6 +206,7 @@ async def get_user_by_id(user_id: str) -> Optional[SimpleNamespace]:
         is_active=user_doc.get("is_active", True),
         is_banned=user_doc.get("is_banned", False),
         class_id=user_doc.get("class_id"),
+        student_number=user_doc.get("student_number"),
         created_at=user_doc.get("created_at"),
         updated_at=user_doc.get("updated_at"),
     )

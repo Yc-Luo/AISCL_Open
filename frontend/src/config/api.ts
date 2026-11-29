@@ -11,6 +11,7 @@ export const API_CONFIG = {
 export const API_ENDPOINTS = {
     AUTH: {
         LOGIN: '/auth/login',
+        STUDENT_LOGIN: '/auth/student-login',
         REGISTER: '/auth/register',
         ME: '/auth/me',
         REFRESH: '/auth/refresh',

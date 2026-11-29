@@ -89,19 +89,19 @@ export interface Student {
     id: string
     username: string
     email: string
+    student_number?: string | null
     avatar_url?: string
 }
 
 export interface StudentImportItem {
     username: string
-    email: string
-    password?: string
+    student_number: string
 }
 
 export interface StudentImportResult {
     row: number
     username: string
-    email: string
+    student_number: string
     status: 'created' | 'linked' | 'skipped' | 'failed'
     message: string
     user_id?: string
@@ -119,11 +119,6 @@ export const courseService = {
     getCourses: async (): Promise<Course[]> => {
         const response = await api.get('/courses')
         return response.data.courses // Backend returns { courses: [...] }
-    },
-
-    joinCourse: async (inviteCode: string): Promise<{ message: string; course_id: string }> => {
-        const response = await api.post('/courses/join', { invite_code: inviteCode.trim().toUpperCase() })
-        return response.data
     },
 
     getExperimentTemplates: async (): Promise<ExperimentTemplateOption[]> => {
@@ -196,7 +191,7 @@ export const courseService = {
 
     bulkImportStudents: async (
         courseId: string,
-        data: { students: StudentImportItem[]; default_password?: string }
+        data: { students: StudentImportItem[] }
     ): Promise<StudentImportResponse> => {
         const response = await api.post(`/courses/${courseId}/students/bulk-import`, data)
         return response.data

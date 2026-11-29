@@ -161,6 +161,15 @@ describe('student project context', () => {
     expect(submit.disabled).toBe(false)
   })
 
+  it('shows the imported class without a second course-join step', async () => {
+    mocks.getCourses.mockResolvedValue([{ id: 'course', name: '测试课程', semester: '2026' }])
+    open('/student/projects')
+    await screen.findByText('班级：测试课程')
+    expect(screen.queryByRole('button', { name: '加入课程' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '退出登录' }))
+    expect(screen.getByRole('dialog', { name: '退出登录？' })).toBeTruthy()
+  })
+
   it('drops a late project response on group change and clears the authorized context on account change', async () => {
     const previous = deferred<ReturnType<typeof project>>()
     mocks.getProject.mockReturnValueOnce(previous.promise).mockResolvedValueOnce(project('group-b'))

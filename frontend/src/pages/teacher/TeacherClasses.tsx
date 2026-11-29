@@ -295,7 +295,7 @@ function StudentRoster({ students }: { students: Student[] }) {
         {students.slice((page - 1) * pageSize, page * pageSize).map(student => (
           <li key={student.id} className="grid gap-1 py-3 text-sm sm:grid-cols-2">
             <span className="break-words font-medium">{student.username}</span>
-            <span className="break-words text-slate-600">{student.email}</span>
+            <span className="break-words text-slate-600">{student.student_number || '未登记学号'}</span>
           </li>
         ))}
       </ul>

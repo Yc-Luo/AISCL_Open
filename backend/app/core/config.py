@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     DEBUG: bool = True
     LOG_LEVEL: str = "INFO"
     SECRET_KEY: str = Field(..., min_length=32)
-    PUBLIC_REGISTRATION_ENABLED: bool = False
+    STUDENT_NUMBER_LOGIN_ENABLED: bool = True
     PASSWORD_RESET_ENABLED: bool = False
     METRICS_PUBLIC_ENABLED: bool = False
 

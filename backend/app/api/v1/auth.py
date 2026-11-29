@@ -20,7 +20,6 @@ This module handles user authentication, authorization, and session management.
 - Token blacklisting on logout
 """
 
-import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -30,24 +29,26 @@ from app.repositories.refresh_token import RefreshToken
 from app.repositories.user import User
 from app.core.config import settings
 from app.core.datetime_utils import utc_isoformat
-from app.core.db.mongodb import mongodb
 from app.core.security import limiter
 from app.core.schemas.auth import (
     LoginRequest,
     RegisterRequest,
     PasswordResetConfirm,
     PasswordResetRequest,
+    StudentLoginRequest,
     TokenRefreshRequest,
     TokenResponse,
 )
 from app.services.auth_service import (
+    authenticate_access_token,
+    authenticate_student,
     authenticate_user,
     create_access_token,
     create_refresh_token,
     create_reset_token,
-    get_user_by_id,
     get_password_hash,
     hash_token,
+    is_valid_session,
     revoke_all_refresh_tokens,
     revoke_refresh_token,
     save_refresh_token,
@@ -63,25 +64,12 @@ async def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
 ) -> User:
     """Get current authenticated user from JWT token."""
-    token = credentials.credentials
-    payload = verify_token(token, token_type="access")
-    if not payload:
+    user = await authenticate_access_token(credentials.credentials)
+    if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid authentication credentials",
             headers={"WWW-Authenticate": "Bearer"},
-        )
-    user_id: str = payload.get("sub")
-    if not user_id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authentication credentials",
-        )
-    user = await get_user_by_id(user_id)
-    if not user or not user.is_active or user.is_banned:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not found or inactive",
         )
     return user
 
@@ -113,98 +101,22 @@ async def get_me(current_user: User = Depends(get_current_user)) -> dict:
 @router.post(
     "/register",
     response_model=TokenResponse,
-    summary="User Registration",
-    description="Register a new user account",
+    summary="Public registration unavailable",
 )
 @limiter.limit("5/hour")
 async def register(request: Request, register_data: RegisterRequest) -> TokenResponse:
-    """User registration endpoint."""
-    if not settings.PUBLIC_REGISTRATION_ENABLED:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Public registration is disabled",
-        )
-
-    if register_data.role != "student":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Public registration can only create student accounts",
-        )
-
-    users = mongodb.get_database()["users"]
-
-    # Check if user already exists
-    existing_user = await asyncio.wait_for(
-        users.find_one({"email": register_data.email}),
-        timeout=5,
-    )
-    if existing_user:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Email already registered",
-        )
-    
-    existing_username = await asyncio.wait_for(
-        users.find_one({"username": register_data.username}),
-        timeout=5,
-    )
-    if existing_username:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Username already taken",
-        )
-    
-    # Create new user
-    from datetime import datetime
-    user_payload = {
-        "username": register_data.username,
-        "email": register_data.email,
-        "password_hash": get_password_hash(register_data.password),
-        "role": register_data.role,
-        "phone": register_data.phone,
-        "is_active": True,
-        "is_banned": False,
-        "settings": {},
-        "created_at": datetime.utcnow(),
-        "updated_at": datetime.utcnow(),
-    }
-    insert_result = await asyncio.wait_for(users.insert_one(user_payload), timeout=5)
-    new_user_id = insert_result.inserted_id
-    
-    # Generate tokens
-    access_token = create_access_token(data={"sub": str(new_user_id)})
-    refresh_token = create_refresh_token(data={"sub": str(new_user_id)})
-    
-    # Save refresh token
-    token_hash = hash_token(refresh_token)
-    try:
-        await save_refresh_token(str(new_user_id), token_hash)
-    except Exception as exc:
-        logger.warning("register refresh token persistence failed for user %s: %s", register_data.email, exc)
-    
-    return TokenResponse(
-        access_token=access_token,
-        refresh_token=refresh_token,
-        token_type="bearer",
-        user={
-            "id": str(new_user_id),
-            "username": user_payload["username"],
-            "email": user_payload["email"],
-            "role": user_payload["role"],
-            "avatar_url": None,
-            "settings": user_payload["settings"],
-            "is_active": user_payload["is_active"],
-            "created_at": utc_isoformat(user_payload["created_at"]),
-        },
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Public registration is disabled. Students must be imported into a class.",
     )
 
 
 @router.post(
     "/login",
     response_model=TokenResponse,
-    summary="User Login",
+    summary="Staff login",
     description="""
-    Authenticate user and return JWT tokens.
+    Authenticate a teacher or an administrator and return JWT tokens.
 
     Accepts login credentials (email, username, or phone) and returns
     access and refresh tokens for subsequent API calls.
@@ -250,24 +162,52 @@ async def login(request: Request, login_data: LoginRequest) -> TokenResponse:
         username=login_data.username,
         phone=login_data.phone,
         password=login_data.password,
+        role=login_data.role,
     )
 
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Incorrect email/username/phone or password",
+            detail="身份、账号或密码不正确。",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    access_token = create_access_token(data={"sub": str(user.id)})
-    refresh_token = create_refresh_token(data={"sub": str(user.id)})
+    return await _issue_login_tokens(user)
+
+
+@router.post("/student-login", response_model=TokenResponse)
+@limiter.limit("60/minute")
+async def student_login(request: Request, login_data: StudentLoginRequest) -> TokenResponse:
+    if not settings.STUDENT_NUMBER_LOGIN_ENABLED:
+        raise HTTPException(status_code=403, detail="本平台未启用学号登录，请联系教师。")
+    user = await authenticate_student(login_data.student_number)
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="无法以该学号登录，请核对学号并向教师确认已导入班级。",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return await _issue_login_tokens(user)
+
+
+def _session_claims(user) -> dict:
+    claims = {"sub": str(user.id)}
+    if user.role == "student":
+        claims["student_class_id"] = user.class_id
+    return claims
+
+
+async def _issue_login_tokens(user) -> TokenResponse:
+    claims = _session_claims(user)
+    access_token = create_access_token(data=claims)
+    refresh_token = create_refresh_token(data=claims)
 
     # Save refresh token
     token_hash = hash_token(refresh_token)
     try:
         await save_refresh_token(str(user.id), token_hash)
     except Exception as exc:
-        logger.warning("login refresh token persistence failed for user %s: %s", user.email, exc)
+        logger.warning("Login refresh persistence failed for account %s: %s", user.id, type(exc).__name__)
 
     return TokenResponse(
         access_token=access_token,
@@ -305,15 +245,16 @@ async def refresh_token(request: Request, token_data: TokenRefreshRequest) -> To
         )
 
     user = await User.get(user_id)
-    if not user or not user.is_active or user.is_banned:
+    if not await is_valid_session(user, payload):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found or inactive",
         )
 
     # Rotate refresh token to reduce the impact of token leakage.
-    new_access_token = create_access_token(data={"sub": str(user.id)})
-    new_refresh_token = create_refresh_token(data={"sub": str(user.id)})
+    claims = _session_claims(user)
+    new_access_token = create_access_token(data=claims)
+    new_refresh_token = create_refresh_token(data=claims)
     await revoke_refresh_token(token_hash)
     await save_refresh_token(str(user.id), hash_token(new_refresh_token))
 
@@ -341,7 +282,7 @@ async def request_password_reset(request: Request, reset_data: PasswordResetRequ
     if not settings.PASSWORD_RESET_ENABLED:
         return {"message": "Password reset email sent (if user exists)"}
 
-    user = await User.find_one(User.email == reset_data.email)
+    user = await User.find_one({"email": reset_data.email, "role": {"$in": ["teacher", "admin"]}})
     if user:
         token = create_reset_token(reset_data.email)
         if settings.DEBUG and settings.APP_ENV != "production":
@@ -373,7 +314,7 @@ async def reset_password(reset_data: PasswordResetConfirm) -> dict:
             detail="Invalid token payload"
         )
         
-    user = await User.find_one(User.email == email)
+    user = await User.find_one({"email": email, "role": {"$in": ["teacher", "admin"]}})
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
