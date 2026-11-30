@@ -1,5 +1,5 @@
 # Multi-stage build for optimized Node.js application
-FROM node:20-alpine as base
+FROM node:22-alpine as base
 
 # Set environment variables
 ENV NODE_ENV=production

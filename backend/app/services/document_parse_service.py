@@ -6,17 +6,23 @@ import asyncio
 import io
 import logging
 import re
+import shutil
+import subprocess
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 import httpx
+from fastapi.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.repositories.resource import Resource
 from app.repositories.system_config import SystemConfig
 from app.services.rag_service import rag_service
+from app.services.resource_preview_service import PreviewConversionUnavailable, resource_preview_service
 from app.services.storage_service import storage_service
 
 logger = logging.getLogger(__name__)
@@ -163,6 +169,8 @@ class DocumentParseService:
         if not config.enabled:
             if fallback_text:
                 return await self._index_local_text(resource, fallback_text)
+            if resource_preview_service.is_pdf(resource) or resource_preview_service.can_convert_to_pdf(resource):
+                return await self._process_local_pdf(resource)
             await resource.set_rag_status("disabled", "MinerU is not configured")
             return False
 
@@ -195,6 +203,55 @@ class DocumentParseService:
         if not content and fallback_text:
             return await self._index_local_text(resource, fallback_text)
         return await rag_service.index_resource(resource, content)
+
+    async def _process_local_pdf(self, resource: Resource) -> bool:
+        resource.parse_provider = "local"
+        await resource.set_rag_status("parsing")
+        try:
+            content = await run_in_threadpool(self._extract_local_pdf_text, resource)
+        except (PreviewConversionUnavailable, ValueError) as exc:
+            await resource.set_rag_status("failed", str(exc))
+            return False
+        except Exception:
+            logger.exception("Local text extraction failed for resource %s", resource.id)
+            await resource.set_rag_status("failed", "Local PDF text extraction failed")
+            return False
+        if not content:
+            await resource.set_rag_status("no_text", "No extractable text layer; scanned pages require OCR")
+            return False
+        return await self._index_local_text(resource, content)
+
+    @staticmethod
+    def _extract_local_pdf_text(resource: Resource) -> str:
+        pdftotext = shutil.which("pdftotext")
+        if not pdftotext:
+            raise ValueError("Local PDF text extraction is unavailable")
+        pdf_key = (
+            resource.file_key if resource_preview_service.is_pdf(resource)
+            else resource_preview_service.get_or_create_pdf_preview_key(resource)
+        )
+        with tempfile.TemporaryDirectory(prefix="aiscl-extract-") as folder:
+            pdf = Path(folder) / "resource.pdf"
+            text = Path(folder) / "resource.txt"
+            with pdf.open("wb") as output:
+                storage_service.write_file_to(pdf_key, output)
+            try:
+                # Poppler's default reading order preserves columns better than fixed layout.
+                subprocess.run(
+                    [pdftotext, "-enc", "UTF-8", str(pdf), str(text)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=45,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError("Local PDF text extraction timed out") from exc
+            with text.open("rb") as extracted:
+                limit = 2 * 1024 * 1024
+                data = extracted.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError("Extracted text is too large; split the source file before indexing")
+            return data.decode("utf-8").strip()
 
     @staticmethod
     async def _index_local_text(resource: Resource, content: str) -> bool:

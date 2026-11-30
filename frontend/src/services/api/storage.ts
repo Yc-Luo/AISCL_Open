@@ -181,16 +181,18 @@ export const storageService = {
     await api.delete(`${API_ENDPOINTS.RESOURCES}/resources/${resourceId}`)
   },
 
-  async downloadResource(resourceId: string): Promise<Blob> {
+  async downloadResource(resourceId: string, signal?: AbortSignal): Promise<Blob> {
     const response = await api.get(`${API_ENDPOINTS.RESOURCES}/resources/${resourceId}/download`, {
       responseType: 'blob',
+      signal,
     })
     return response.data
   },
 
-  async previewResourcePdf(resourceId: string): Promise<Blob> {
+  async previewResourcePdf(resourceId: string, signal?: AbortSignal): Promise<Blob> {
     const response = await api.get(`${API_ENDPOINTS.RESOURCES}/resources/${resourceId}/preview-pdf`, {
       responseType: 'blob',
+      signal,
     })
     return response.data
   },

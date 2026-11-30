@@ -33,6 +33,13 @@ class ResourcePreviewService:
     }
     OFFICE_EXTENSIONS = {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"}
 
+    @staticmethod
+    def is_pdf(resource: Resource) -> bool:
+        mime = (resource.mime_type or "").split(";", 1)[0].strip().lower()
+        return mime in {"application/pdf", "application/x-pdf"} or (
+            mime in {"", "application/octet-stream"} and Path(resource.filename or "").suffix.lower() == ".pdf"
+        )
+
     def can_convert_to_pdf(self, resource: Resource) -> bool:
         mime_type = (resource.mime_type or "").split(";", 1)[0].strip().lower()
         suffix = Path(resource.filename or "").suffix.lower()
@@ -72,7 +79,7 @@ class ResourcePreviewService:
                 "--nologo",
                 "--nofirststartwizard",
                 "--norestore",
-                f"-env:UserInstallation=file://{profile_path}",
+                f"-env:UserInstallation={profile_path.as_uri()}",
                 "--convert-to",
                 "pdf",
                 "--outdir",

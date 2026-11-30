@@ -12,6 +12,7 @@ from fastapi import BackgroundTasks
 
 from app.api.v1 import storage
 from app.core.config import settings
+from app.repositories.project import Project
 from app.repositories.resource import Resource
 from app.services.document_parse_service import document_parse_service
 from app.services.embedding_service import EmbeddingService, EmbeddingRuntimeConfig, embedding_service
@@ -127,6 +128,34 @@ async def test_mineru_without_text_keeps_returned_artifacts(monkeypatch, resourc
     embedding_service.embed_texts.assert_not_awaited()
 
 
+@pytest.mark.parametrize("content", ["Evidence in the PDF", "", ValueError("Local PDF text extraction is unavailable")])
+async def test_local_pdf_ingestion_distinguishes_textless_and_failed_files(
+    monkeypatch, resource, ingestion, mock_http, content
+):
+    monkeypatch.setattr(document_parse_service, "get_mineru_config", AsyncMock(return_value=SimpleNamespace(enabled=False)))
+    extract = Mock(side_effect=content) if isinstance(content, Exception) else Mock(return_value=content)
+    monkeypatch.setattr(document_parse_service, "_extract_local_pdf_text", extract)
+    qdrant = AsyncMock(return_value=True)
+    monkeypatch.setattr("app.services.rag_service.vector_store_service.upsert_points", qdrant)
+
+    result = await document_parse_service.process_resource("id")
+    assert resource.parse_provider == "local"
+    assert ingestion[0][0]["parse_status"] == "parsing"
+    extract.assert_called_once_with(resource)
+    if isinstance(content, Exception):
+        assert not result and resource.parse_status == "failed"
+        assert resource.parse_error == str(content)
+    elif not content:
+        assert not result and resource.parse_status == "no_text"
+        assert "require OCR" in resource.parse_error
+    else:
+        assert result and resource.parse_status == "indexed"
+        assert qdrant.await_args.args[0][0]["payload"]["content"] == content
+        return
+    qdrant.assert_not_awaited()
+    embedding_service.embed_texts.assert_not_awaited()
+
+
 @pytest.mark.parametrize("vectors", [[], [[0.1]], [[0.1], []], [[0.1], [0.2], [0.3]]])
 async def test_rag_rejects_incomplete_or_excess_embedding_batches(resource, ingestion, mock_http, vectors):
     embedding_service.embed_texts.return_value = vectors
@@ -144,6 +173,67 @@ async def test_embedding_service_checks_provider_vector_count(monkeypatch, mock_
     monkeypatch.setattr(EmbeddingService, "_resolve_config", AsyncMock(return_value=cfg))
     monkeypatch.setattr(EmbeddingService, method, AsyncMock(return_value=[[0.1]]))
     assert await EmbeddingService.embed_texts(["one", "two"]) == []
+
+
+async def test_reordered_embedding_response_keeps_search_result_with_its_chunk(
+    monkeypatch, resource, ingestion, mock_http
+):
+    cfg = EmbeddingRuntimeConfig(
+        provider="openai_compatible", api_key="test", base_url="https://embedding.invalid/v1",
+        model="test", embedding_type="db",
+    )
+    monkeypatch.setattr(EmbeddingService, "_resolve_config", AsyncMock(return_value=cfg))
+    monkeypatch.setattr(embedding_service, "embed_texts", EmbeddingService.embed_texts)
+    monkeypatch.setattr(Project, "get", AsyncMock(return_value=None))
+    points = []
+
+    def handler(request):
+        if request.url.host == "embedding.invalid":
+            inputs = json.loads(request.content)["input"]
+            if inputs == ["alpha", "bravo"]:
+                return httpx.Response(200, json={"data": [
+                    {"index": 1, "embedding": [0.0, 1.0]},
+                    {"index": 0, "embedding": [1.0, 0.0]},
+                ]})
+            assert inputs == ["find bravo"]
+            return httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.0, 1.0]}]})
+
+        assert request.url.host == "qdrant.invalid"
+        if request.method == "GET":
+            return httpx.Response(200, json={"result": {"config": {"params": {"vectors": {"size": 2}}}}})
+        payload = json.loads(request.content)
+        if request.method == "PUT":
+            points.extend(payload["points"])
+            return httpx.Response(200, json={"status": "ok", "result": {"status": "completed"}})
+        assert request.url.path.endswith("/points/search")
+        return httpx.Response(200, json={"result": [
+            {"id": point["id"], "payload": point["payload"], "score": 1.0}
+            for point in points if point["vector"] == payload["vector"]
+        ]})
+
+    mock_http(handler)
+    assert await rag_service.process_resource("id", "alphabravo", chunk_size=5, overlap=0)
+    assert resource.parse_status == "indexed"
+    matches = await rag_service._vector_retrieve(resource.project_id, "find bravo", limit=1)
+    assert [(match["content"], match["chunk_index"]) for match in matches] == [("bravo", 1)]
+
+
+@pytest.mark.parametrize("indices", [(0, 0), (0, 2), (0, None), (False, 1), (None, None)])
+async def test_openai_compatible_validates_explicit_indices(monkeypatch, mock_http, indices):
+    cfg = EmbeddingRuntimeConfig(
+        provider="openai_compatible", api_key="test", base_url="https://embedding.invalid/v1",
+        model="test", embedding_type="db",
+    )
+    monkeypatch.setattr(settings, "RAG_VECTOR_ENABLED", True)
+    monkeypatch.setattr(EmbeddingService, "_resolve_config", AsyncMock(return_value=cfg))
+    rows = [
+        {"embedding": [value], **({"index": index} if index is not None else {})}
+        for value, index in zip([0.1, 0.2], indices)
+    ]
+    mock_http(lambda request: httpx.Response(200, json={"data": rows}))
+
+    expected = [[0.1], [0.2]] if indices == (None, None) else []
+    assert await EmbeddingService.embed_texts(["alpha", "bravo"]) == expected
 
 
 async def test_embedding_failure_is_not_a_mineru_failure(monkeypatch, resource, ingestion, mock_http):

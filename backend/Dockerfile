@@ -61,6 +61,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     libreoffice-writer \
     libreoffice-calc \
     libreoffice-impress \
+    poppler-utils \
     fonts-noto-cjk \
     fontconfig \
     && rm -rf /var/lib/apt/lists/*

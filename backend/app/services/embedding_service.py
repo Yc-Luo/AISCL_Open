@@ -235,7 +235,7 @@ class EmbeddingService:
 
         vectors = EmbeddingService._extract_vectors(data)
         if not vectors:
-            logger.warning("OpenAI-compatible embedding response contained no vectors: %s", data)
+            logger.warning("OpenAI-compatible embedding response contained no usable vectors")
         return vectors
 
     @staticmethod
@@ -267,9 +267,30 @@ class EmbeddingService:
         if isinstance(data.get("vectors"), list):
             return data["vectors"]
 
-        if isinstance(data.get("data"), list):
+        rows = data.get("data")
+        if isinstance(rows, list):
+            if any(isinstance(row, dict) and "index" in row for row in rows):
+                # Explicit input indices must map every response row to one chunk.
+                indexed = {}
+                for row in rows:
+                    if not isinstance(row, dict):
+                        return []
+                    index = row.get("index")
+                    vector = row.get("embedding")
+                    if (
+                        type(index) is not int
+                        or not 0 <= index < len(rows)
+                        or index in indexed
+                        or not isinstance(vector, list)
+                        or not vector
+                    ):
+                        logger.warning("Embedding response contains invalid or incomplete input indices/vectors")
+                        return []
+                    indexed[index] = vector
+                return [indexed[index] for index in range(len(rows))]
+
             vectors = []
-            for item in data["data"]:
+            for item in rows:
                 if isinstance(item, dict) and isinstance(item.get("embedding"), list):
                     vectors.append(item["embedding"])
             if vectors:

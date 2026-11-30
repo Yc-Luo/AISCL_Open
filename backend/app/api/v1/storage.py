@@ -898,7 +898,7 @@ async def preview_resource_pdf(
     resource_id: str,
     current_user: User = Depends(get_current_user),
 ):
-    """Return an inline PDF preview for Office resources after permission checks."""
+    """Stream a PDF or an Office layout conversion after permission checks."""
     resource = await Resource.get(resource_id)
     if not resource:
         raise HTTPException(
@@ -907,11 +907,10 @@ async def preview_resource_pdf(
         )
     await _ensure_resource_download_access(current_user, resource)
 
-    normalized_mime_type = _normalize_mime_type(resource.mime_type)
     preview_key = resource.file_key
     preview_filename = resource.filename
 
-    if normalized_mime_type != "application/pdf":
+    if not resource_preview_service.is_pdf(resource):
         try:
             preview_key = await run_in_threadpool(
                 resource_preview_service.get_or_create_pdf_preview_key,
@@ -931,7 +930,8 @@ async def preview_resource_pdf(
             ) from exc
 
     try:
-        response = storage_service.client.get_object(
+        response = await run_in_threadpool(
+            storage_service.client.get_object,
             settings.MINIO_BUCKET_NAME,
             preview_key,
         )

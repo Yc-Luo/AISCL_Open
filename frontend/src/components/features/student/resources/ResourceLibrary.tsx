@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react'
+import { lazy, Suspense, useEffect, useState, useCallback, useRef } from 'react'
 import {
   Archive,
   BookOpen,
@@ -38,6 +38,8 @@ import {
 import { Button } from "../../../ui/button"
 import { Toast } from "../../../ui/Toast"
 
+const PdfPreview = lazy(() => import('./PdfPreview'))
+
 interface ResourceLibraryProps {
   projectId: string
 }
@@ -61,6 +63,7 @@ interface PreviewState {
   resource: Resource
   kind: PreviewKind
   url?: string
+  pdf?: Blob
   text?: string
   loading: boolean
   error?: string
@@ -103,6 +106,7 @@ function ResourceFiles({ projectId }: ResourceLibraryProps) {
   const [uploading, setUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState<Record<string, number>>({})
   const [preview, setPreview] = useState<PreviewState | null>(null)
+  const previewRequest = useRef<AbortController | null>(null)
   const { user } = useAuthStore()
 
   // Custom dialog state
@@ -147,6 +151,8 @@ function ResourceFiles({ projectId }: ResourceLibraryProps) {
       if (preview?.url) window.URL.revokeObjectURL(preview.url)
     }
   }, [preview?.url])
+
+  useEffect(() => () => previewRequest.current?.abort(), [])
 
   const onDrop = useCallback(
     async (acceptedFiles: File[]) => {
@@ -242,7 +248,9 @@ function ResourceFiles({ projectId }: ResourceLibraryProps) {
 
   const handlePreview = async (resource: Resource) => {
     const kind = getPreviewKind(resource)
-    if (preview?.url) window.URL.revokeObjectURL(preview.url)
+    previewRequest.current?.abort()
+    const request = new AbortController()
+    previewRequest.current = request
     setPreview({ resource, kind, loading: kind !== 'unsupported' })
 
     trackingService.track({
@@ -254,25 +262,32 @@ function ResourceFiles({ projectId }: ResourceLibraryProps) {
     if (kind === 'unsupported') return
 
     try {
-      const blob = kind === 'office'
-        ? await storageService.previewResourcePdf(resource.id)
-        : await storageService.downloadResource(resource.id)
+      const isPdf = kind === 'pdf' || kind === 'office'
+      const blob = isPdf
+        ? await storageService.previewResourcePdf(resource.id, request.signal)
+        : await storageService.downloadResource(resource.id, request.signal)
+      if (request.signal.aborted) return
+      if (isPdf) {
+        setPreview({ resource, kind, pdf: blob, loading: false })
+        return
+      }
       if (kind === 'text') {
         const text = await blob.text()
-        setPreview({ resource, kind, text, loading: false })
+        if (!request.signal.aborted) setPreview({ resource, kind, text, loading: false })
         return
       }
 
       const url = window.URL.createObjectURL(blob)
       setPreview({ resource, kind, url, loading: false })
     } catch (error) {
+      if (request.signal.aborted) return
       console.error('Failed to preview resource:', error)
       setPreview({ resource, kind, loading: false, error: '预览加载失败，请下载后查看。' })
     }
   }
 
   const closePreview = () => {
-    if (preview?.url) window.URL.revokeObjectURL(preview.url)
+    previewRequest.current?.abort()
     setPreview(null)
   }
 
@@ -314,12 +329,12 @@ function ResourceFiles({ projectId }: ResourceLibraryProps) {
   }
 
   const getResourceKind = (resource: Resource) => {
-    const mimeType = (resource.mime_type || '').toLowerCase()
+    const mimeType = (resource.mime_type || '').split(';', 1)[0].trim().toLowerCase()
     const ext = getExtension(resource.filename)
     if (mimeType.startsWith('image/')) return 'image'
     if (mimeType.startsWith('video/')) return 'video'
     if (mimeType.startsWith('audio/')) return 'audio'
-    if (mimeType === 'application/pdf' || ext === 'pdf') return 'pdf'
+    if (mimeType === 'application/pdf' || mimeType === 'application/x-pdf' || ext === 'pdf') return 'pdf'
     if (mimeType.includes('word') || ['doc', 'docx'].includes(ext)) return 'word'
     if (mimeType.includes('spreadsheet') || mimeType.includes('excel') || ['xls', 'xlsx', 'csv'].includes(ext)) return ext === 'csv' ? 'csv' : 'sheet'
     if (mimeType.includes('presentation') || mimeType.includes('powerpoint') || ['ppt', 'pptx'].includes(ext)) return 'slides'
@@ -417,7 +432,10 @@ function ResourceFiles({ projectId }: ResourceLibraryProps) {
       return { title: resource.parse_error || '资源入库失败，可联系教师', icon: <TriangleAlert size={14} />, className: 'bg-rose-50 text-rose-700 ring-1 ring-rose-100' }
     }
     if (status === 'unsupported' || status === 'no_text' || status === 'disabled' || status === 'unverified') {
-      return { title: INACTIVE_RAG_LABELS[status], icon: <MinusCircle size={14} />, className: 'bg-slate-50 text-slate-500 ring-1 ring-slate-100' }
+      const title = status === 'no_text' && resource.parse_error?.includes('OCR')
+        ? '没有可提取的文字层，扫描件需要 OCR；原文件已保存'
+        : INACTIVE_RAG_LABELS[status]
+      return { title, icon: <MinusCircle size={14} />, className: 'bg-slate-50 text-slate-500 ring-1 ring-slate-100' }
     }
     return { title: '等待解析入库', icon: <Clock3 size={14} />, className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-100' }
   }
@@ -577,10 +595,10 @@ function ResourceFiles({ projectId }: ResourceLibraryProps) {
         )}
       </div>
       <Dialog open={!!preview} onOpenChange={(open) => !open && closePreview()}>
-        <DialogContent className="max-h-[92vh] max-w-[min(96vw,64rem)] overflow-hidden rounded-2xl p-0">
+        <DialogContent className="h-[min(90dvh,60rem)] max-w-[min(96vw,64rem)] overflow-hidden rounded-2xl p-0">
           {preview && (
-            <div className="flex max-h-[92vh] flex-col">
-              <DialogHeader className="border-b border-slate-100 px-5 py-4">
+            <div className="flex min-h-0 flex-col">
+              <DialogHeader className="shrink-0 border-b border-slate-100 px-5 py-4 pr-10">
                 <DialogTitle className="truncate text-base font-bold text-slate-900" title={preview.resource.filename}>
                   {preview.resource.filename}
                 </DialogTitle>
@@ -588,11 +606,15 @@ function ResourceFiles({ projectId }: ResourceLibraryProps) {
                   {preview.kind === 'unsupported'
                     ? '该格式暂不支持直接在线渲染。'
                     : preview.kind === 'office'
-                      ? '已转换为 PDF 预览，尽量保持原版式。'
+                      ? 'Office 原版式预览（转换为 PDF）'
                     : '在线预览'}
                 </DialogDescription>
               </DialogHeader>
-              <div className="min-h-[28rem] flex-1 overflow-auto bg-slate-50 p-4">
+              {preview.pdf ? (
+                <Suspense fallback={<p role="status" className="flex-1 px-4 py-6 text-center text-sm text-slate-600">正在加载预览…</p>}>
+                  <PdfPreview key={preview.resource.id} file={preview.pdf} />
+                </Suspense>
+              ) : <div className="min-h-0 flex-1 overflow-auto bg-slate-50 p-4">
                 {preview.loading && (
                   <div className="flex h-[28rem] items-center justify-center gap-2 text-sm text-slate-500">
                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -617,9 +639,6 @@ function ResourceFiles({ projectId }: ResourceLibraryProps) {
                     <audio src={preview.url} controls className="w-full max-w-xl" />
                   </div>
                 )}
-                {!preview.loading && !preview.error && (preview.kind === 'pdf' || preview.kind === 'office') && preview.url && (
-                  <iframe src={preview.url} title={preview.resource.filename} className="h-[72vh] w-full rounded-lg border border-slate-200 bg-white" />
-                )}
                 {!preview.loading && !preview.error && preview.kind === 'text' && (
                   <pre className="min-h-[28rem] whitespace-pre-wrap rounded-lg bg-white p-4 text-sm leading-6 text-slate-700 shadow-sm">
                     {preview.text || ''}
@@ -641,8 +660,8 @@ function ResourceFiles({ projectId }: ResourceLibraryProps) {
                     )}
                   </div>
                 )}
-              </div>
-              <DialogFooter className="border-t border-slate-100 px-5 py-3">
+              </div>}
+              <DialogFooter className="shrink-0 border-t border-slate-100 px-5 py-3">
                 <Button variant="ghost" onClick={closePreview} className="rounded-xl">关闭</Button>
                 <Button onClick={() => handleDownload(preview.resource)} className="rounded-xl bg-indigo-600 text-white hover:bg-indigo-700">
                   下载
