@@ -13,12 +13,18 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin
 
 import httpx
+from bson import ObjectId
 
 from app.core.config import settings
+from app.core.schemas.course import CourseWebSearchPolicy
+from app.repositories.course import Course
+from app.repositories.project import Project
 from app.repositories.system_config import SystemConfig
 
 
 MASKED_SECRET_VALUE = "********"
+MAX_WEB_QUERY_LENGTH = 240
+SEARCH_KEY_PROVIDERS = {"tavily", "brave", "bing", "serpapi"}
 PLATFORM_OPERATION_TERMS = {
     "aiscl",
     "平台",
@@ -48,6 +54,11 @@ class WebSearchConfig:
     base_url: str
     max_results: int
     learner_enabled: bool = False
+
+    def is_configured(self) -> bool:
+        if self.provider == "searxng":
+            return bool(self.base_url)
+        return self.provider in SEARCH_KEY_PROVIDERS and bool(self.api_key)
 
 
 def _as_bool(value: Optional[str], default: bool = False) -> bool:
@@ -83,10 +94,8 @@ class WebSearchService:
             "web_search_base_url",
             "web_search_max_results",
         ]
-        db_values: Dict[str, Optional[str]] = {}
-        for key in keys:
-            config = await SystemConfig.find_one(SystemConfig.key == key)
-            db_values[key] = config.value.strip() if config and isinstance(config.value, str) else None
+        rows = await SystemConfig.find({"key": {"$in": keys}}).to_list()
+        db_values = {row.key: row.value.strip() for row in rows if isinstance(row.value, str)}
 
         api_key = db_values.get("web_search_key") or settings.WEB_SEARCH_API_KEY
         if api_key == MASKED_SECRET_VALUE:
@@ -109,13 +118,33 @@ class WebSearchService:
             return False
         return not any(term.lower() in normalized for term in PLATFORM_OPERATION_TERMS)
 
-    async def is_enabled(self) -> bool:
+    @staticmethod
+    async def course_policy(project: Project | None) -> CourseWebSearchPolicy:
+        if not project or project.is_template or not project.course_id or not ObjectId.is_valid(project.course_id):
+            return CourseWebSearchPolicy()
+        course = await Course.get(project.course_id)
+        return course.web_search_policy if course else CourseWebSearchPolicy()
+
+    async def platform_readiness(self) -> CourseWebSearchPolicy:
         config = await self.get_config()
-        return config.enabled and bool(config.base_url or config.provider in {"brave", "bing", "serpapi", "tavily"})
+        configured = config.is_configured()
+        return CourseWebSearchPolicy(
+            learner_enabled=configured and config.learner_enabled,
+            ai_fallback_enabled=configured and config.enabled,
+        )
+
+    async def search_for_project_fallback(self, project_id: str, query: str, *, max_results: int) -> List[Dict[str, Any]]:
+        normalized = " ".join(query.split())
+        if len(normalized) > MAX_WEB_QUERY_LENGTH or not self.should_search(normalized) or not ObjectId.is_valid(project_id):
+            return []
+        project = await Project.get(project_id)
+        if not (await self.course_policy(project)).ai_fallback_enabled:
+            return []
+        return await self.search(normalized, max_results=max_results)
 
     async def search(self, query: str, *, max_results: Optional[int] = None) -> List[Dict[str, Any]]:
         config = await self.get_config()
-        if not config.enabled or not self.should_search(query):
+        if not config.enabled or not config.is_configured() or not self.should_search(query):
             return []
         return await self._search_provider(query, config, max_results)
 
@@ -142,6 +171,13 @@ class WebSearchService:
                 "success": False,
                 "service": "web_search",
                 "error": "联网检索未启用。请先打开学生主动检索或 AI 联网兜底。",
+                "config": self.safe_summary(config),
+            }
+        if not config.is_configured():
+            return {
+                "success": False,
+                "service": "web_search",
+                "error": "检索服务未配置完整，请检查服务商、地址和密钥。",
                 "config": self.safe_summary(config),
             }
         results = await self._search_provider("AISCL web search connectivity test", config, 2)

@@ -31,6 +31,20 @@ class CourseAISettingsResponse(BaseModel):
     settings: Optional[CourseAISettings]
 
 
+class CourseWebSearchPolicy(BaseModel):
+    """Live, opt-in permissions shared by all groups in a class."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    learner_enabled: StrictBool = False
+    ai_fallback_enabled: StrictBool = False
+
+
+class CourseWebSearchPolicyResponse(BaseModel):
+    policy: CourseWebSearchPolicy
+    platform_ready: CourseWebSearchPolicy
+
+
 class CourseResponse(BaseModel):
     """Course response schema."""
 

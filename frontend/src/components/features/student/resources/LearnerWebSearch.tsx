@@ -17,6 +17,20 @@ interface SearchResponse {
   can_save: boolean
 }
 
+type SearchAccess = 'available' | 'course_disabled' | 'platform_disabled' | 'provider_unavailable'
+
+const unavailableLabel = {
+  course_disabled: '本班未启用学生网页检索。',
+  platform_disabled: '平台尚未开放学生网页检索。',
+  provider_unavailable: '网页检索服务暂不可用。',
+}
+
+function deniedAccess(error: unknown) {
+  const data = isAxiosError<{ error?: { message?: string }; detail?: string }>(error) ? error.response?.data : undefined
+  const detail = data?.error?.message ?? data?.detail
+  return detail === 'course_disabled' || detail === 'platform_disabled' || detail === 'provider_unavailable' ? detail : null
+}
+
 function searchError(error: unknown) {
   switch (isAxiosError(error) ? error.response?.status : undefined) {
     case 403: return '学生网页检索尚未启用。'
@@ -38,6 +52,8 @@ function actionError(error: unknown, action: 'open' | 'save') {
 
 export default function LearnerWebSearch({ projectId }: { projectId: string }) {
   const endpoint = `/projects/${projectId}/web-search`
+  const [access, setAccess] = useState<SearchAccess | 'loading' | 'error'>('loading')
+  const [accessCheck, setAccessCheck] = useState(0)
   const [query, setQuery] = useState('')
   const [response, setResponse] = useState<SearchResponse | null>(null)
   const [searching, setSearching] = useState(false)
@@ -50,10 +66,29 @@ export default function LearnerWebSearch({ projectId }: { projectId: string }) {
 
   useEffect(() => () => searchRequest.current?.abort(), [])
 
+  useEffect(() => {
+    const controller = new AbortController()
+    void api.get<{ state: SearchAccess }>(endpoint, { signal: controller.signal }).then(({ data }) => {
+      if (!controller.signal.aborted) setAccess(data.state)
+    }, () => {
+      if (!controller.signal.aborted) setAccess('error')
+    })
+    return () => controller.abort()
+  }, [endpoint, accessCheck])
+
+  const handleAccessChange = (failure: unknown) => {
+    const status = deniedAccess(failure)
+    if (!status) return false
+    setAccess(status)
+    setResponse(null)
+    setActiveSource(null)
+    return true
+  }
+
   const runSearch = async (event: FormEvent) => {
     event.preventDefault()
     const requestQuery = query.trim()
-    if (requestQuery.length < 2 || searching || saving) return
+    if (access !== 'available' || requestQuery.length < 2 || searching || saving) return
     const controller = new AbortController()
     searchRequest.current?.abort()
     searchRequest.current = controller
@@ -65,7 +100,7 @@ export default function LearnerWebSearch({ projectId }: { projectId: string }) {
       const { data } = await api.post<SearchResponse>(endpoint, { query: requestQuery }, { signal: controller.signal })
       if (!controller.signal.aborted) setResponse(data)
     } catch (failure) {
-      if (!controller.signal.aborted) setError(searchError(failure))
+      if (!controller.signal.aborted && !handleAccessChange(failure)) setError(searchError(failure))
     } finally {
       if (!controller.signal.aborted) setSearching(false)
     }
@@ -78,7 +113,7 @@ export default function LearnerWebSearch({ projectId }: { projectId: string }) {
   }
 
   const saveSource = async (result: SearchResult) => {
-    if (saving) return
+    if (access !== 'available' || saving) return
     setSaving(true)
     setError('')
     try {
@@ -92,10 +127,27 @@ export default function LearnerWebSearch({ projectId }: { projectId: string }) {
       }))
       setActiveSource(null)
     } catch (failure) {
-      setError(actionError(failure, 'save'))
+      if (!handleAccessChange(failure)) setError(actionError(failure, 'save'))
     } finally {
       setSaving(false)
     }
+  }
+
+  if (access !== 'available') {
+    return (
+      <div className="flex flex-wrap items-center gap-2 p-4 text-sm text-slate-600">
+        <p role={access === 'error' ? 'alert' : 'status'}>
+          {access === 'loading' ? '正在检查网页检索权限…' :
+            access === 'error' ? '无法检查网页检索权限。' : unavailableLabel[access]}
+        </p>
+        {access !== 'loading' && (
+          <Button type="button" variant="outline" size="sm" onClick={() => {
+            setAccess('loading')
+            setAccessCheck(value => value + 1)
+          }}>重新检查</Button>
+        )}
+      </div>
+    )
   }
 
   return (

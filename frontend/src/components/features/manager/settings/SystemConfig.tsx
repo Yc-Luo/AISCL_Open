@@ -1236,7 +1236,7 @@ export default function SystemConfig() {
                                     <option value="true">启用</option>
                                 </select>
                                 <p className="text-xs text-slate-400 leading-relaxed">
-                                    默认 false。启用后，仅在本地资料/Wiki 无命中且不是平台操作问题时使用。
+                                    平台总开关。仅对教师已启用该功能的班级开放。
                                 </p>
                             </div>
                             <label className="space-y-2 text-sm font-semibold text-slate-700">
@@ -1303,7 +1303,7 @@ export default function SystemConfig() {
 
                         <div className="rounded-xl border border-sky-100 bg-sky-50/60 p-4 text-xs text-sky-900 space-y-2">
                             <p className="font-bold">设计约束</p>
-                            <p>AI 联网只作为 RAG 兜底。学生主动检索独立启用，只向服务商发送学生填写的检索词。</p>
+                            <p>两项平台开关独立。教师还需在本班启用对应权限；学生主动检索只向服务商发送学生填写的检索词。</p>
                             <p>示例：provider=searxng，Base URL=https://your-searxng.example.com；provider=tavily，Base URL=https://api.tavily.com/search。</p>
                         </div>
                         {renderTestResult(webSearchTestResult)}

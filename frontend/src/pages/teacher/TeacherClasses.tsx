@@ -5,6 +5,7 @@ import { ROUTES } from '../../config/routes'
 import { courseService, type Course, type Student } from '../../services/api/course'
 import { useAuthStore } from '../../stores/authStore'
 import ClassAISettings from './ClassAISettings'
+import ClassWebSearchSettings from './ClassWebSearchSettings'
 import CourseExports from './CourseExports'
 import CourseLearningDesign from './CourseLearningDesign'
 
@@ -236,6 +237,7 @@ function ClassDetail({ course, params, onUpdated }: {
             panel === 'resources' ? <CourseResource course={course} /> :
               <div className="min-w-0 space-y-5">
                 <ClassAISettings courseId={course.id} />
+                <ClassWebSearchSettings courseId={course.id} />
                 <CourseLearningDesign courseId={course.id} />
               </div>
         )}

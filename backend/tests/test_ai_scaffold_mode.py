@@ -138,6 +138,34 @@ class RuntimeTests(IsolatedAsyncioTestCase):
                     ai.group_memory_service.get_stage_memory_context.assert_not_awaited()
                     ai.group_memory_service.refresh_and_get_group_state_context.assert_not_awaited()
 
+    async def test_tutor_stream_offers_external_query_to_only_one_retrieval_path(self):
+        for context_source, graph_version, query_in_graph in (
+            (None, None, False),
+            ("floating_ai", None, True),
+            (None, "research-graph-v3-stage-aware", True),
+        ):
+            with self.subTest(context_source=context_source, graph_version=graph_version):
+                project = project_with("multi_agent")
+                project.experiment_version["graph_version"] = graph_version
+                self.project_get.return_value = project
+                chat_data = self.chat_data.model_copy(update={"use_rag": True, "context_source": context_source})
+                with patch.object(ai, "AIMessage") as message, \
+                        patch.object(ai, "_floating_activity_context", AsyncMock(return_value="")), \
+                        patch.object(ai.ai_service, "generate_conversation_title", AsyncMock(return_value="Title")), \
+                        patch.object(ai.rag_service, "retrieve_context",
+                                     AsyncMock(return_value={"content": "retrieved text", "citations": []})) as prefetch, \
+                        patch.object(ai.agent_service, "chat_stream", Mock(side_effect=reply_stream)) as graph:
+                    message.find.return_value.count = AsyncMock(return_value=0)
+                    message.return_value = SimpleNamespace(id="message", insert=AsyncMock())
+                    response = await ai.chat_stream.__wrapped__(chat_data, None, self.user)
+                    events = "".join([chunk async for chunk in response.body_iterator])
+                self.assertIn("event: done", events)
+                if graph_version:
+                    prefetch.assert_not_awaited()
+                else:
+                    self.assertEqual(prefetch.await_args.kwargs["web_query"], None if query_in_graph else chat_data.message)
+                self.assertEqual(graph.call_args.kwargs["context"]["web_query"], chat_data.message if query_in_graph else None)
+
     async def test_group_reply_uses_current_mode_for_experimental_memory(self):
         for mode in (" MULTI-AI ", None, "general-ai", "unknown"):
             with self.subTest(mode=mode):

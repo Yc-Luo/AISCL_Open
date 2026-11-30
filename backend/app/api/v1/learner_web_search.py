@@ -5,6 +5,7 @@ import logging
 import socket
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from bson import ObjectId
@@ -22,16 +23,17 @@ from app.repositories.research_event import ResearchEvent
 from app.repositories.user import User
 from app.repositories.wiki_item import WikiItem
 from app.services.auth_service import verify_token
-from app.services.web_search_service import web_search_service
+from app.services.web_search_service import MAX_WEB_QUERY_LENGTH, WebSearchConfig, web_search_service
 from app.services.wiki_service import wiki_service
 
 router = APIRouter(prefix="/projects/{project_id}/web-search", tags=["learner web search"])
 logger = logging.getLogger(__name__)
 _RESULT_TOKEN = "learner_web_result"
+SearchState = Literal["available", "course_disabled", "platform_disabled", "provider_unavailable"]
 
 
 class SearchBody(BaseModel):
-    query: str = Field(min_length=2, max_length=240)
+    query: str = Field(min_length=2, max_length=MAX_WEB_QUERY_LENGTH)
 
 
 class ResultAction(BaseModel):
@@ -109,6 +111,24 @@ def _result_claims(body: ResultAction, project: Project, user: User) -> dict:
     return claims
 
 
+async def _learner_search_state(project: Project) -> tuple[SearchState, WebSearchConfig | None]:
+    if not (await web_search_service.course_policy(project)).learner_enabled:
+        return "course_disabled", None
+    config = await web_search_service.get_config()
+    if not config.learner_enabled:
+        return "platform_disabled", None
+    if not config.is_configured():
+        return "provider_unavailable", None
+    return "available", config
+
+
+@router.get("")
+async def search_status(project_id: str, user: User = Depends(get_current_user)) -> dict[str, SearchState]:
+    project = await _student_project(project_id, user)
+    state, _ = await _learner_search_state(project)
+    return {"state": state}
+
+
 @router.post("")
 @limiter.limit("20/minute", key_func=_rate_key)
 async def search(project_id: str, body: SearchBody, request: Request, user: User = Depends(_search_actor)):
@@ -117,15 +137,9 @@ async def search(project_id: str, body: SearchBody, request: Request, user: User
     if len(query) < 2:
         raise HTTPException(status_code=422, detail="Please enter a search query")
 
-    config = await web_search_service.get_config()
-    if not config.learner_enabled:
-        raise HTTPException(status_code=403, detail="Learner search is not enabled")
-    if config.provider == "searxng":
-        configured = bool(config.base_url)
-    else:
-        configured = config.provider in {"tavily", "brave", "bing", "serpapi"} and bool(config.api_key)
-    if not configured:
-        raise HTTPException(status_code=503, detail="Search provider is not configured")
+    state, config = await _learner_search_state(project)
+    if config is None:
+        raise HTTPException(status_code=503 if state == "provider_unavailable" else 403, detail=state)
     try:
         raw = await web_search_service.search_for_learner(query, config)
     except Exception as exc:
@@ -181,6 +195,9 @@ async def save_result(project_id: str, body: SaveResult, request: Request, user:
     claims = _result_claims(body, project, user)
     if project.is_archived or not await can_edit_project_content(user, project):
         raise HTTPException(status_code=403, detail="Group knowledge is read-only")
+    state, _ = await _learner_search_state(project)
+    if state != "available":
+        raise HTTPException(status_code=503 if state == "provider_unavailable" else 403, detail=state)
 
     query = {"project_id": str(project.id), "source_type": "web", "source_id": claims["source_id"]}
     existing = await WikiItem.find_one(query)

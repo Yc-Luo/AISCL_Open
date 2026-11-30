@@ -40,6 +40,16 @@ export interface CourseAISettings {
     auto_prompt_enabled: boolean
 }
 
+export interface CourseWebSearchPolicy {
+    learner_enabled: boolean
+    ai_fallback_enabled: boolean
+}
+
+export interface CourseWebSearchPolicyResponse {
+    policy: CourseWebSearchPolicy
+    platform_ready: CourseWebSearchPolicy
+}
+
 export type BuiltinRoleId = 'evidence_researcher' | 'viewpoint_challenger' | 'feedback_prompter' | 'problem_progressor'
 
 export interface BuiltinLearningDesignRole {
@@ -153,6 +163,19 @@ export const courseService = {
             auto_prompt_enabled: settings.auto_prompt_enabled,
         })
         return response.data.settings
+    },
+
+    getCourseWebSearchPolicy: async (courseId: string): Promise<CourseWebSearchPolicyResponse> => {
+        const response = await api.get<CourseWebSearchPolicyResponse>(`/courses/${encodeURIComponent(courseId)}/web-search-policy`)
+        return response.data
+    },
+
+    updateCourseWebSearchPolicy: async (courseId: string, policy: CourseWebSearchPolicy): Promise<CourseWebSearchPolicyResponse> => {
+        const response = await api.put<CourseWebSearchPolicyResponse>(`/courses/${encodeURIComponent(courseId)}/web-search-policy`, {
+            learner_enabled: policy.learner_enabled,
+            ai_fallback_enabled: policy.ai_fallback_enabled,
+        })
+        return response.data
     },
 
     getCourseStudents: async (courseId: string): Promise<Student[]> => {

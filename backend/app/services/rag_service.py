@@ -223,6 +223,7 @@ class RAGService:
         source_types: Optional[List[str]] = None,
         wiki_item_types: Optional[List[str]] = None,
         record_event: bool = True,
+        web_query: Optional[str] = None,
     ) -> dict:
         """Retrieve context using Wiki-first lightweight retrieval."""
         if max_results <= 0:
@@ -275,16 +276,17 @@ class RAGService:
         final_results = unique_results[:max_results]
         web_results: List[dict] = []
         if (
-            not final_results
+            web_query
+            and not final_results
             and (not source_types or set(source_types).issubset({"wiki", "resource"}))
-            and await web_search_service.is_enabled()
-            and web_search_service.should_search(query)
         ):
             try:
-                web_results = await web_search_service.search(query, max_results=max_results)
+                web_results = await web_search_service.search_for_project_fallback(
+                    project_id, web_query, max_results=max_results,
+                )
                 final_results = web_results[:max_results]
-            except Exception as exc:  # noqa: BLE001
-                print(f"Web search fallback error: {exc}")
+            except Exception as exc:
+                logger.warning("Web search fallback failed: %s", type(exc).__name__)
 
         if record_event:
             await RAGService._record_retrieval_event(

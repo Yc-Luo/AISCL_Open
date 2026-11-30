@@ -14,6 +14,7 @@ vi.mock('../../services/api/course', () => ({
   courseService: {
     getCourses: vi.fn(), getCourseStudents: vi.fn(),
     getCourseAISettings: vi.fn(), updateCourseAISettings: vi.fn(),
+    getCourseWebSearchPolicy: vi.fn(),
     getLearningDesign: vi.fn(), getLearningDesignModels: vi.fn(), saveLearningDesign: vi.fn(), applyLearningDesign: vi.fn(),
     createCourse: vi.fn(), updateCourse: vi.fn(), getExperimentTemplates: vi.fn(),
   },
@@ -53,6 +54,10 @@ function open(path = '') {
     { id: 's1', username: '学生甲', email: 'student@example.test' },
   ])
   vi.mocked(courseService.getCourseAISettings).mockResolvedValue(null)
+  vi.mocked(courseService.getCourseWebSearchPolicy).mockResolvedValue({
+    policy: { learner_enabled: false, ai_fallback_enabled: true },
+    platform_ready: { learner_enabled: true, ai_fallback_enabled: false },
+  })
   vi.mocked(courseService.getLearningDesign).mockResolvedValue(null)
   vi.mocked(courseService.getLearningDesignModels).mockResolvedValue([])
   render(<MemoryRouter initialEntries={[`/teacher/overview${path}`]}>
@@ -86,11 +91,12 @@ it('filters owned courses and preserves view settings when returning from the ro
   expect(screen.queryByText('秋季班')).toBeNull()
 })
 
-it('does not mount a section for a direct link to an unowned class', async () => {
-  open('/other?section=activity&panel=tasks')
+it.each(['tasks', 'design'])('does not mount the %s section for a direct link to an unowned class', async panel => {
+  open(`/other?section=activity&panel=${panel}`)
   await screen.findByText('找不到该班级，或该班级不属于当前账号。')
   expect(courseService.getCourseStudents).not.toHaveBeenCalled()
   expect(courseService.getCourseAISettings).not.toHaveBeenCalled()
+  expect(courseService.getCourseWebSearchPolicy).not.toHaveBeenCalled()
   expect(courseService.getLearningDesign).not.toHaveBeenCalled()
   expect(courseService.getLearningDesignModels).not.toHaveBeenCalled()
   expect(screen.queryByTestId('scoped-tasks')).toBeNull()
@@ -156,6 +162,19 @@ it('pages the roster, clamps jumps and resets the page when the page size change
     expect(input.value).toBe('1')
     expect(screen.getAllByRole('listitem')).toHaveLength(size)
   }
+})
+
+it('shows class-wide web search in AI and stages only', async () => {
+  open('/spring?section=activity&panel=design')
+  const search = within(await screen.findByRole('region', { name: '班级网页搜索' }))
+  expect(search.getByText(/所有小组（含已有小组）/)).toBeTruthy()
+  expect((await search.findByRole<HTMLInputElement>('checkbox', { name: 'AI 补充网页搜索' })).checked).toBe(true)
+  expect(courseService.getCourseWebSearchPolicy).toHaveBeenCalledTimes(1)
+  expect(courseService.getCourseWebSearchPolicy).toHaveBeenCalledWith('spring')
+  expect(screen.getByRole('region', { name: 'AI 支持设置' })).toBeTruthy()
+  fireEvent.click(screen.getByRole('link', { name: '任务发布' }))
+  await screen.findByTestId('scoped-tasks')
+  expect(screen.queryByRole('region', { name: '班级网页搜索' })).toBeNull()
 })
 
 it('does not show pagination while the roster is loading or empty', async () => {

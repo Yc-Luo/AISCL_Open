@@ -19,6 +19,7 @@ vi.mock('../../services/api/course', () => ({
   courseService: { getCourses: vi.fn(), getCourseStudents: vi.fn() },
 }))
 vi.mock('./ClassAISettings', () => ({ default: () => null }))
+vi.mock('./ClassWebSearchSettings', () => ({ default: () => null }))
 vi.mock('./CourseLearningDesign', () => ({ default: () => null }))
 
 const base = '/courses/spring/export-jobs'

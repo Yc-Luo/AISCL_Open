@@ -316,6 +316,7 @@ class AgentService:
                 ),
                 source_types=rag_plan.get("source_types"),
                 wiki_item_types=rag_plan.get("wiki_item_types"),
+                web_query=context.get("web_query") if context else None,
             )
         
         merged_context = {
@@ -491,6 +492,7 @@ class AgentService:
                     experiment_version_id=context.get("experiment_version_id"),
                     source_types=rag_plan.get("source_types"),
                     wiki_item_types=rag_plan.get("wiki_item_types"),
+                    web_query=context.get("web_query"),
                 )
                 yield {
                     "type": "retrieval_step",

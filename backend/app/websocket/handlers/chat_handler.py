@@ -1332,6 +1332,7 @@ async def handle_chat_op(sio, sid, data, user_id):
                 
             if is_ai_mentioned:
                 routing_context = _extract_routing_context(project, content) if project else {}
+                routing_context["web_query"] = content if not file_info else None
                 # Trigger AI response in background
                 # Use project_id as session_id to maintain context
                 asyncio.create_task(

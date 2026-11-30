@@ -3,13 +3,14 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, expect, it, vi } from 'vitest'
 import LearnerWebSearch from './LearnerWebSearch'
 
-const post = vi.hoisted(() => vi.fn())
-vi.mock('../../../../services/api/client', () => ({ default: { post } }))
+const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }))
+vi.mock('../../../../services/api/client', () => ({ default: { get, post } }))
 
-afterEach(() => { cleanup(); post.mockReset() })
+afterEach(() => { cleanup(); get.mockReset(); post.mockReset() })
 
 it('searches on submit, records opening the original, and saves only on confirmation', async () => {
   const path = '/projects/group-a/web-search'
+  get.mockResolvedValueOnce({ data: { state: 'available' } })
   post
     .mockResolvedValueOnce({ data: {
       can_save: true,
@@ -22,7 +23,7 @@ it('searches on submit, records opening the original, and saves only on confirma
     .mockResolvedValueOnce({ data: { already_saved: false } })
   render(<LearnerWebSearch projectId="group-a" />)
 
-  const search = screen.getByRole('button', { name: '搜索' })
+  const search = await screen.findByRole('button', { name: '搜索' })
   expect((search as HTMLButtonElement).disabled).toBe(true)
   fireEvent.change(screen.getByRole('searchbox', { name: '搜索网页' }), { target: { value: ' 衍射研究 ' } })
   expect(post).not.toHaveBeenCalled()
@@ -43,11 +44,21 @@ it('searches on submit, records opening the original, and saves only on confirma
   expect(screen.queryByRole('button', { name: '保存来源' })).toBeNull()
 })
 
-it('shows the disabled state without replacing the files view or showing actions', async () => {
-  post.mockRejectedValueOnce({ isAxiosError: true, response: { status: 403 } })
+it('checks permission without sending a keyword and can retry after the class enables search', async () => {
+  get.mockResolvedValueOnce({ data: { state: 'course_disabled' } })
   render(<LearnerWebSearch projectId="group-b" />)
+  await screen.findByText('本班未启用学生网页检索。')
+  expect(screen.queryByRole('searchbox')).toBeNull()
+  expect(post).not.toHaveBeenCalled()
+  get.mockResolvedValueOnce({ data: { state: 'available' } })
+  fireEvent.click(screen.getByRole('button', { name: '重新检查' }))
+  await screen.findByRole('searchbox')
+
+  post.mockRejectedValueOnce({ isAxiosError: true, response: {
+    status: 403, data: { error: { code: 403, message: 'course_disabled', type: 'http_exception' } },
+  } })
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: '衍射研究' } })
   fireEvent.click(screen.getByRole('button', { name: '搜索' }))
-  expect((await screen.findByRole('alert')).textContent).toBe('学生网页检索尚未启用。')
+  await screen.findByText('本班未启用学生网页检索。')
   await waitFor(() => expect(screen.queryByRole('button', { name: '保存到知识沉淀' })).toBeNull())
 })

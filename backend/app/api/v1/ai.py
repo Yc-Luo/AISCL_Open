@@ -299,6 +299,12 @@ async def _build_project_ai_context(
     }
 
 
+def _web_query_for_tutor(chat_data: AIChatRequest) -> str | None:
+    if not chat_data.use_rag or chat_data.attachment_ids or chat_data.selected_text:
+        return None
+    return chat_data.message or None
+
+
 def _configured_tutor_context(project: Project, chat_data: AIChatRequest, user_id: str) -> dict:
     version = project.experiment_version or {}
     stage = version.get("current_stage")
@@ -315,6 +321,7 @@ def _configured_tutor_context(project: Project, chat_data: AIChatRequest, user_i
         "ai_scaffold_mode": "multi_agent",
         "preferred_subagent": None,
         "use_rag": chat_data.use_rag,
+        "web_query": _web_query_for_tutor(chat_data),
         "runtime_model_id": _tutor_multi_agent_model_id(version),
         **design,
     }
@@ -578,6 +585,7 @@ async def chat(
             context = await rag_service.retrieve_context(
                 chat_data.project_id,
                 chat_data.message,
+                web_query=_web_query_for_tutor(chat_data),
                 user_id=str(current_user.id),
                 actor_type="ai_tutor" if chat_data.role_id == "default-tutor" else "system",
                 stage_id=chat_data.current_stage,
@@ -815,6 +823,12 @@ async def chat_stream(
         tutor_meta = _build_tutor_ai_meta(chat_data, use_role_view=use_role_view)
         yield _sse_event("meta", {"ai_meta": tutor_meta})
 
+        graph_reads_raw_message = (
+            bool(course_graph)
+            or graph_version == "research-graph-v3-stage-aware"
+            or chat_data.context_source == "floating_ai"
+        )
+        web_query = _web_query_for_tutor(chat_data)
         # Retrieve context inside the SSE generator so the client receives
         # progress feedback during potentially slow RAG calls.
         context = None
@@ -830,6 +844,7 @@ async def chat_stream(
                 context = await rag_service.retrieve_context(
                     chat_data.project_id,
                     chat_data.message,
+                    web_query=None if graph_reads_raw_message else web_query,
                     user_id=str(current_user.id),
                     actor_type="ai_tutor" if chat_data.role_id == "default-tutor" else "system",
                     stage_id=chat_data.current_stage,
@@ -902,6 +917,7 @@ async def chat_stream(
                 "source_actor_type": "ai_tutor" if chat_data.role_id == "default-tutor" else "system",
                 "user_id": str(current_user.id),
                 "group_id": f"project:{chat_data.project_id}",
+                "web_query": web_query if graph_reads_raw_message else None,
                 "project_task_context": context.get("project_task_context") if context else "",
                 "learner_selection_context": context.get("learner_selection_context"),
                 "stage_memory_context": context.get("stage_memory_context") if context else "",
@@ -947,11 +963,7 @@ async def chat_stream(
                 },
             )
             final_event_meta = {}
-            stream_message = (
-                chat_data.message or ""
-                if course_graph or graph_version == "research-graph-v3-stage-aware" or chat_data.context_source == "floating_ai"
-                else final_message
-            )
+            stream_message = (chat_data.message or "") if graph_reads_raw_message else final_message
             async for event in agent_service.chat_stream(
                 persona_key=chat_data.role_id, # Passed but currently ignored by Supervisor logic
                 message=stream_message,

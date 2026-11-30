@@ -24,6 +24,8 @@ from app.core.schemas.course import (
     CourseStudentImportResponse,
     CourseStudentImportRowResult,
     CourseUpdateRequest,
+    CourseWebSearchPolicy,
+    CourseWebSearchPolicyResponse,
 )
 from app.core.schemas.learning_design import (
     ApplyLearningDesignResponse,
@@ -40,6 +42,7 @@ from app.services.course_model_service import (
 )
 from app.services.project_service import project_service
 from app.services.research_config_service import research_config_service
+from app.services.web_search_service import web_search_service
 
 router = APIRouter(prefix="/courses", tags=["courses"])
 
@@ -334,6 +337,30 @@ async def update_course_ai_settings(
     if not result.matched_count:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found")
     return CourseAISettingsResponse(settings=settings)
+
+
+@router.get("/{course_id}/web-search-policy", response_model=CourseWebSearchPolicyResponse)
+async def get_course_web_search_policy(
+    course: Course = Depends(_get_course_for_ai_configuration),
+) -> CourseWebSearchPolicyResponse:
+    return CourseWebSearchPolicyResponse(
+        policy=course.web_search_policy,
+        platform_ready=await web_search_service.platform_readiness(),
+    )
+
+
+@router.put("/{course_id}/web-search-policy", response_model=CourseWebSearchPolicyResponse)
+async def update_course_web_search_policy(
+    policy: CourseWebSearchPolicy,
+    course: Course = Depends(_get_course_for_ai_configuration),
+) -> CourseWebSearchPolicyResponse:
+    readiness = await web_search_service.platform_readiness()
+    result = await Course.find_one({"_id": course.id, "teacher_id": course.teacher_id}).set(
+        {"web_search_policy": policy.model_dump(), "updated_at": datetime.utcnow()},
+    )
+    if not result.matched_count:
+        raise HTTPException(status_code=404, detail="Course no longer available")
+    return CourseWebSearchPolicyResponse(policy=policy, platform_ready=readiness)
 
 
 @router.get("/{course_id}/learning-design", response_model=LearningDesignResponse)
