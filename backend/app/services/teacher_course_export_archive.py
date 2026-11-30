@@ -24,6 +24,7 @@ from app.repositories.document import Document, DocumentVersion
 from app.repositories.inquiry_snapshot import InquirySnapshot
 from app.repositories.project import Project
 from app.repositories.research_event import ResearchEvent
+from app.core.schemas.research_events import LEARNER_WEB_EVENTS
 from app.repositories.resource import Resource
 from app.repositories.task import Task
 from app.repositories.task_submission_artifact import TaskSubmissionArtifact
@@ -78,12 +79,12 @@ SCHEMAS = {
     "discussion": "case_id object_id actor_id actor_type occurred_at stage_id stage_label_zh experiment_version_id message_type event_type content",
     "documents": "case_id object_id actor_id occurred_at title text html reference_only",
     "document_versions": "case_id object_id document_id actor_id occurred_at version_number",
-    "knowledge": "case_id object_id actor_id occurred_at stage_id stage_label_zh item_type title content",
+    "knowledge": "case_id object_id actor_id occurred_at stage_id stage_label_zh item_type title content source_id source_url",
     "snapshots": "case_id object_id actor_id occurred_at snapshot_type snapshot_version",
     "submissions": "case_id object_id actor_id occurred_at title release_id status note linked_object_ids reference_only",
     "submission_files": "case_id object_id task_id actor_id occurred_at filename mime_type size artifact_type archive_path",
     "resources": "case_id object_id actor_id occurred_at filename mime_type size archive_path",
-    "event_sequence": "case_id sequence_index event_id event_source event_domain event_type actor_id actor_type occurred_at stage_id stage_label_zh experiment_version_id object_id",
+    "event_sequence": "case_id sequence_index event_id event_source event_domain event_type actor_id actor_type occurred_at stage_id stage_label_zh experiment_version_id object_id search_id source_id result_rank result_count query_length",
     "document_update_operations": "case_id operation_id object_id actor_id occurred_at operation_type payload_size",
     "stage_summary": "case_id stage_id stage_label_zh events public_messages unique_student_actors",
     "group_counts": "case_id student_count " + " ".join(COUNTS.values()),
@@ -123,6 +124,7 @@ EVENT_TYPES = {
         "course_task_auto_submit",
     ),
     "wiki": ("wiki_item_created", "wiki_item_updated", "wiki_item_quoted"),
+    "rag": tuple(sorted(LEARNER_WEB_EVENTS)),
 }
 DOCUMENT_SCOPE = {"scope": {"$in": ["shared", None]}}
 LIBRARY_SCOPE = {"source_type": {"$in": ["library", None]}}
@@ -310,11 +312,11 @@ async def _knowledge(scope, case, actor, bounds, stage_id, shared_ids, include_c
             "visibility": {"$in": ["project", "group", None]},
             "group_id": {"$in": [None, project_id, f"project:{project_id}"]},
             "$or": [
-                {"source_type": {"$in": ["manual", "teacher_brief", "inquiry", None]}},
+                {"source_type": {"$in": ["manual", "teacher_brief", "inquiry", "web", None]}},
                 {"source_type": "document", "source_id": {"$in": shared_ids}},
             ],
         },
-        "created_by updated_at stage_id item_type title"
+        "created_by updated_at stage_id item_type title source_type source_id source_url"
         + (" content" if include_content else ""),
     )
     return [
@@ -322,6 +324,7 @@ async def _knowledge(scope, case, actor, bounds, stage_id, shared_ids, include_c
             **_record(case, actor, "wiki", item, "created_by", "updated_at"),
             **_stage_fields(_stage(item.get("stage_id"))),
             **{field: item.get(field) for field in ("item_type", "title", "content")},
+            **({field: item.get(field) for field in ("source_id", "source_url")} if item.get("source_type") == "web" else {}),
         }
         for item in rows
     ]
@@ -569,7 +572,9 @@ async def _research(tables, project_id, case, actor, bounds, stage_id, shared_id
             **_staged("stage_id", stage_id),
             "$or": branches,
         },
-        "event_time event_type event_domain actor_type user_id stage_id experiment_version_id payload.document_id payload.wiki_item_id payload.task_id",
+        "event_time event_type event_domain actor_type user_id stage_id experiment_version_id "
+        "payload.document_id payload.wiki_item_id payload.task_id payload.search_id payload.source_id "
+        "payload.result_rank payload.result_count payload.query_length",
     )
     events = []
     for item in rows:
@@ -586,7 +591,7 @@ async def _research(tables, project_id, case, actor, bounds, stage_id, shared_id
             (
                 "wiki",
                 "wiki_item_id",
-                event_type in {"wiki_item_created", "wiki_item_updated"},
+                event_type in {"wiki_item_created", "wiki_item_updated", "learner_web_result_save"},
             ),
         ):
             if matches:
@@ -594,6 +599,17 @@ async def _research(tables, project_id, case, actor, bounds, stage_id, shared_id
                 if isinstance(candidate, str) and _id(prefix, candidate) in objects:
                     object_id = _id(prefix, candidate)
                 break
+        search_fields = {}
+        if item["event_domain"] == "rag" and event_type in LEARNER_WEB_EVENTS:
+            payload = item.get("payload") or {}
+            search = str(item["_id"]) if event_type == "learner_web_search" else payload.get("search_id")
+            search_fields = {
+                "search_id": _id("research", search) if search else None,
+                "source_id": payload.get("source_id"),
+                "result_rank": payload.get("result_rank"),
+                "result_count": payload.get("result_count"),
+                "query_length": payload.get("query_length"),
+            }
         events.append(
             {
                 "case_id": case,
@@ -606,6 +622,7 @@ async def _research(tables, project_id, case, actor, bounds, stage_id, shared_id
                 "actor_id": actor(item.get("user_id")),
                 "experiment_version_id": item.get("experiment_version_id"),
                 "occurred_at": item["event_time"],
+                **search_fields,
                 **_stage_fields(_stage(item.get("stage_id"))),
             }
         )
@@ -986,6 +1003,12 @@ def write_teacher_export(
             "not anonymization of public contributions. Counts cover exported records, not all platform activity.",
         }
         if profile == "research":
+            manifest["learner_web_search"] = (
+                "Within a case, learner_web_result_open and learner_web_result_save reference "
+                "learner_web_search via search_id (the search event_id). source_id joins saved webpages "
+                "in knowledge.csv when the card is in the export window. Filters may exclude parent rows. "
+                "Opening indicates a click, not a completed read. The query text is not collected."
+            )
             manifest["document_update_operations"] = (
                 "Persisted Yjs protocol updates (update and sync-step-2), not text, keystrokes, or semantic "
                 "actions. Rows are scoped to currently shared documents and the timestamp window. "

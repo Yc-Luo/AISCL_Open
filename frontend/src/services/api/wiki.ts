@@ -20,6 +20,7 @@ export interface WikiItem {
   summary?: string | null
   source_type: string
   source_id?: string | null
+  source_url?: string | null
   source_event_ids?: string[]
   linked_item_ids?: string[]
   created_by: string

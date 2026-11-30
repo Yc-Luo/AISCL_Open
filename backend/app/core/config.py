@@ -93,6 +93,7 @@ class Settings(BaseSettings):
 
     # Optional web search fallback for RAG.
     WEB_SEARCH_ENABLED: bool = False
+    WEB_SEARCH_LEARNER_ENABLED: bool = False
     WEB_SEARCH_PROVIDER: str = "searxng"
     WEB_SEARCH_API_KEY: str = ""
     WEB_SEARCH_BASE_URL: str = ""

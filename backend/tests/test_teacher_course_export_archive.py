@@ -405,6 +405,51 @@ async def test_research_stage_order_alignment_and_reserved_group_ai(
     assert participation["groups"][0]["case_id"] == data["groups"][0]["case_id"]
 
 
+async def test_research_export_joins_search_click_and_saved_source(store, classroom, tmp_path):
+    context = {
+        "project_id": classroom.project,
+        "group_id": f"project:{classroom.project}",
+        "user_id": classroom.student,
+        "actor_type": "student",
+        "event_domain": "rag",
+        "stage_id": "meaning_exploration",
+    }
+    wiki_id = store.add(
+        builder.WikiItem, project_id=classroom.project, created_by=classroom.student,
+        updated_at=START, stage_id="meaning_exploration", item_type="evidence", title="Optics",
+        content="Student notes", source_type="web", source_id="web:source", source_url="https://example.test/paper",
+    )
+    search_id = store.add(
+        builder.ResearchEvent, **context, event_type="learner_web_search",
+        event_time=START, payload={"query_length": 11, "result_count": 2, "query": "DO NOT EXPORT"},
+    )
+    reference = {"search_id": search_id, "source_id": "web:source", "result_rank": 1}
+    store.add(
+        builder.ResearchEvent, **context, event_type="learner_web_result_open",
+        event_time=START + timedelta(seconds=1), payload=reference,
+    )
+    store.add(
+        builder.ResearchEvent, **context, event_type="learner_web_result_save",
+        event_time=START + timedelta(seconds=2), payload={**reference, "wiki_item_id": wiki_id},
+    )
+    data = await collect(classroom, "research", from_date=DAY, through_date=DAY)
+    path = tmp_path / "search.zip"
+    builder.write_teacher_export(
+        str(path), classroom.course, data, profile="research", include_files=False
+    )
+    with zipfile.ZipFile(path) as archive:
+        events_file = next(name for name in archive.namelist() if name.endswith("/event_sequence.csv"))
+        knowledge_file = next(name for name in archive.namelist() if name.endswith("/knowledge.csv"))
+        search, opened, saved = _csv(archive, events_file)
+        card, = _csv(archive, knowledge_file)
+        assert "DO NOT EXPORT" not in archive.read(events_file).decode("utf-8-sig")
+        assert search["event_id"] == search["search_id"] == opened["search_id"] == saved["search_id"]
+        assert opened["source_id"] == saved["source_id"] == card["source_id"]
+        assert search["result_count"] == "2" and opened["result_rank"] == "1"
+        assert saved["object_id"] == card["object_id"]
+        assert card["source_url"] == "https://example.test/paper"
+
+
 async def test_research_document_protocol_updates_are_public_metadata_only(
     store, classroom, tmp_path
 ):

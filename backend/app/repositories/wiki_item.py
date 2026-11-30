@@ -5,6 +5,7 @@ from typing import List, Optional
 
 from beanie import Document
 from pydantic import Field
+from pymongo import IndexModel
 
 
 class WikiItem(Document):
@@ -23,9 +24,10 @@ class WikiItem(Document):
     summary: Optional[str] = Field(default=None, max_length=500)
     source_type: str = Field(
         default="manual",
-        pattern="^(teacher_brief|resource|document|chat|inquiry|ai|manual|system)$",
+        pattern="^(teacher_brief|resource|document|chat|inquiry|ai|manual|system|web)$",
     )
     source_id: Optional[str] = None
+    source_url: Optional[str] = None
     source_event_ids: List[str] = Field(default_factory=list)
     linked_item_ids: List[str] = Field(default_factory=list)
     created_by: str = Field(..., index=True)
@@ -47,4 +49,9 @@ class WikiItem(Document):
             [("project_id", 1), ("item_type", 1), ("updated_at", -1)],
             [("project_id", 1), ("group_id", 1), ("updated_at", -1)],
             [("source_type", 1), ("source_id", 1)],
+            IndexModel(
+                [("project_id", 1), ("source_type", 1), ("source_id", 1)],
+                unique=True,
+                partialFilterExpression={"source_type": "web"},
+            ),
         ]

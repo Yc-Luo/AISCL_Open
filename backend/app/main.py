@@ -29,6 +29,7 @@ from app.api.v1 import (
     admin_data,
     admin_permissions,
     inquiry,
+    learner_web_search,
     wiki,
 )
 from app.core.cache import close_redis_client, get_redis_client
@@ -210,6 +211,7 @@ app.include_router(admin_permissions.router, prefix="/api/v1")
 app.include_router(admin_data.router, prefix="/api/v1")
 app.include_router(inquiry.router, prefix="/api/v1")
 app.include_router(wiki.router, prefix="/api/v1")
+app.include_router(learner_web_search.router, prefix="/api/v1")
 
 # Mount Socket.IO app
 app.mount("/socket.io", socketio_app)

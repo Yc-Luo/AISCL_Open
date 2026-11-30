@@ -109,6 +109,7 @@ const DEFAULT_CONFIG_VALUES = {
     embeddingGroupId: '',
     embeddingDimensions: '',
     webSearchEnabled: 'false',
+    webSearchLearnerEnabled: 'false',
     webSearchProvider: 'searxng',
     webSearchKey: '',
     webSearchBaseUrl: '',
@@ -213,6 +214,7 @@ export default function SystemConfig() {
                 if (c.key === 'embedding_group_id') newValues.embeddingGroupId = c.value
                 if (c.key === 'embedding_dimensions') newValues.embeddingDimensions = c.value
                 if (c.key === 'web_search_enabled') newValues.webSearchEnabled = c.value
+                if (c.key === 'web_search_learner_enabled') newValues.webSearchLearnerEnabled = c.value
                 if (c.key === 'web_search_provider') newValues.webSearchProvider = c.value
                 if (c.key === 'web_search_key') newValues.webSearchKey = c.value
                 if (c.key === 'web_search_base_url') newValues.webSearchBaseUrl = c.value
@@ -457,6 +459,7 @@ export default function SystemConfig() {
             setWebSearchTestResult(null)
             await Promise.all([
                 adminService.updateConfig('web_search_enabled', configValues.webSearchEnabled, 'Whether RAG may use web search fallback'),
+                adminService.updateConfig('web_search_learner_enabled', configValues.webSearchLearnerEnabled, 'Allow explicit learner web searches'),
                 adminService.updateConfig('web_search_provider', configValues.webSearchProvider, 'Web search provider adapter'),
                 adminService.updateConfig('web_search_key', configValues.webSearchKey, 'Web search API key'),
                 adminService.updateConfig('web_search_base_url', configValues.webSearchBaseUrl, 'Web search API base URL'),
@@ -540,6 +543,7 @@ export default function SystemConfig() {
                 adminService.updateConfig('embedding_group_id', configValues.embeddingGroupId, 'MiniMax embedding group id'),
                 adminService.updateConfig('embedding_dimensions', configValues.embeddingDimensions, 'Embedding vector dimensions'),
                 adminService.updateConfig('web_search_enabled', configValues.webSearchEnabled, 'Whether RAG may use web search fallback'),
+                adminService.updateConfig('web_search_learner_enabled', configValues.webSearchLearnerEnabled, 'Allow explicit learner web searches'),
                 adminService.updateConfig('web_search_provider', configValues.webSearchProvider, 'Web search provider adapter'),
                 adminService.updateConfig('web_search_key', configValues.webSearchKey, 'Web search API key'),
                 adminService.updateConfig('web_search_base_url', configValues.webSearchBaseUrl, 'Web search API base URL'),
@@ -647,6 +651,7 @@ export default function SystemConfig() {
             setIsSavingWebSearch(true)
             await Promise.all([
                 adminService.updateConfig('web_search_enabled', configValues.webSearchEnabled, 'Whether RAG may use web search fallback'),
+                adminService.updateConfig('web_search_learner_enabled', configValues.webSearchLearnerEnabled, 'Allow explicit learner web searches'),
                 adminService.updateConfig('web_search_provider', configValues.webSearchProvider, 'Web search provider adapter'),
                 adminService.updateConfig('web_search_key', configValues.webSearchKey, 'Web search API key'),
                 adminService.updateConfig('web_search_base_url', configValues.webSearchBaseUrl, 'Web search API base URL'),
@@ -1192,7 +1197,7 @@ export default function SystemConfig() {
                     <div className="flex justify-between items-center border-b border-gray-50 pb-4">
                         <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2">
                             <Globe className="w-5 h-5 text-sky-600" />
-                            联网搜索兜底（可选）
+                            联网检索（可选）
                         </h3>
                         <div className="flex items-center gap-2">
                             <Button
@@ -1219,21 +1224,29 @@ export default function SystemConfig() {
                     </div>
 
                     <div className="space-y-4">
-                        <div className="grid grid-cols-2 gap-4">
+                        <div className="grid gap-4 sm:grid-cols-2">
                             <div className="space-y-2">
                                 <label className="text-sm font-semibold text-slate-700 flex items-center gap-2">
                                     <ShieldCheck className="w-4 h-4 text-slate-400" />
-                                    是否启用
+                                    AI 联网兜底
                                 </label>
-                                <Input
-                                    value={configValues.webSearchEnabled}
-                                    onChange={(e) => handleChange('webSearchEnabled', e.target.value)}
-                                    placeholder="true 或 false"
-                                />
+                                <select aria-label="AI 联网兜底" className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
+                                    value={configValues.webSearchEnabled} onChange={(e) => handleChange('webSearchEnabled', e.target.value)}>
+                                    <option value="false">关闭</option>
+                                    <option value="true">启用</option>
+                                </select>
                                 <p className="text-xs text-slate-400 leading-relaxed">
                                     默认 false。启用后，仅在本地资料/Wiki 无命中且不是平台操作问题时使用。
                                 </p>
                             </div>
+                            <label className="space-y-2 text-sm font-semibold text-slate-700">
+                                <span className="block">学生主动检索</span>
+                                <select className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
+                                    value={configValues.webSearchLearnerEnabled} onChange={(e) => handleChange('webSearchLearnerEnabled', e.target.value)}>
+                                    <option value="false">关闭</option>
+                                    <option value="true">启用</option>
+                                </select>
+                            </label>
                             <div className="space-y-2">
                                 <label className="text-sm font-semibold text-slate-700 flex items-center gap-2">
                                     <Globe className="w-4 h-4 text-slate-400" />
@@ -1290,8 +1303,7 @@ export default function SystemConfig() {
 
                         <div className="rounded-xl border border-sky-100 bg-sky-50/60 p-4 text-xs text-sky-900 space-y-2">
                             <p className="font-bold">设计约束</p>
-                            <p>联网搜索只作为 RAG 兜底，不替代项目资源库、Wiki 和任务记忆。</p>
-                            <p>学习者询问“如何上传、如何提交、Wiki 怎么用”等平台操作问题时，后端会优先使用平台功能知识，不触发搜索。</p>
+                            <p>AI 联网只作为 RAG 兜底。学生主动检索独立启用，只向服务商发送学生填写的检索词。</p>
                             <p>示例：provider=searxng，Base URL=https://your-searxng.example.com；provider=tavily，Base URL=https://api.tavily.com/search。</p>
                         </div>
                         {renderTestResult(webSearchTestResult)}

@@ -328,6 +328,21 @@ const EVENT_TYPE_META: Record<string, EventTypeMeta> = {
     description: 'AI 回答前根据问题从项目知识库、文档或聊天记录中检索上下文。',
     analysisCategory: '检索增强',
   },
+  learner_web_search: {
+    label: '学生搜索网页',
+    description: '学习者在小组资料中主动提交网页检索。',
+    analysisCategory: '检索增强',
+  },
+  learner_web_result_open: {
+    label: '打开网页结果',
+    description: '学习者点开一条检索结果，不代表已阅读原文。',
+    analysisCategory: '检索增强',
+  },
+  learner_web_result_save: {
+    label: '保存网页来源',
+    description: '学习者将一条检索结果保存为小组待核验的证据。',
+    analysisCategory: '知识沉淀',
+  },
   citation_attached: {
     label: 'AI回答附加引用',
     description: 'AI 回答生成时附加 Wiki、资源、文档或聊天来源。',

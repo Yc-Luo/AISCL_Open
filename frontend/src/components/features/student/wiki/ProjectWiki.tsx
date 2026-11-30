@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { BookOpen, CheckCircle2, ChevronDown, ChevronUp, FileText, HelpCircle, Plus, Search, Sparkles, Trash2 } from 'lucide-react'
+import { BookOpen, CheckCircle2, ChevronDown, ChevronUp, ExternalLink, FileText, HelpCircle, Plus, Search, Sparkles, Trash2 } from 'lucide-react'
 import { wikiService, WikiItem, WikiItemType } from '../../../../services/api/wiki'
 import { useAuthStore } from '../../../../stores/authStore'
 import { useContextStore } from '../../../../stores/contextStore'
@@ -277,6 +277,7 @@ export default function ProjectWiki({ projectId }: ProjectWikiProps) {
                 const shownText = isExpanded ? contentText : collapsedText
                 const canExpand = canExpandWikiItem(item, collapsedText)
                 const canDelete = canDeleteWikiItem(item)
+                const externalUrl = item.source_type === 'web' && /^https?:\/\//.test(item.source_url ?? '') ? item.source_url : null
 
                 return (
                   <article
@@ -294,6 +295,8 @@ export default function ProjectWiki({ projectId }: ProjectWikiProps) {
                               <CheckCircle2 className="h-3 w-3" />
                               已确认
                             </span>
+                          ) : item.source_type === 'web' ? (
+                            <span className="rounded-md bg-amber-50 px-2 py-1 text-[11px] font-semibold text-amber-800">待核验</span>
                           ) : null}
                         </div>
                         <h3 className="truncate text-base font-bold text-slate-900" title={item.title}>{item.title}</h3>
@@ -318,7 +321,11 @@ export default function ProjectWiki({ projectId }: ProjectWikiProps) {
                     </p>
                     <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
-                        <span>来源：{item.source_type}</span>
+                        {externalUrl ? (
+                          <a href={externalUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-indigo-700 hover:underline">
+                            <ExternalLink className="h-3 w-3" />网页原文
+                          </a>
+                        ) : <span>来源：{item.source_type === 'web' ? '外部网页' : item.source_type}</span>}
                         {item.stage_id ? <span>阶段：{item.stage_id}</span> : null}
                         <span>{new Date(item.updated_at).toLocaleString()}</span>
                       </div>

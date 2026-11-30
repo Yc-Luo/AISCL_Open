@@ -67,6 +67,7 @@ class WikiItemResponse(BaseModel):
     summary: Optional[str] = None
     source_type: str
     source_id: Optional[str] = None
+    source_url: Optional[str] = None
     source_event_ids: List[str] = Field(default_factory=list)
     linked_item_ids: List[str] = Field(default_factory=list)
     created_by: str

@@ -1,8 +1,8 @@
-"""Controlled web search fallback for RAG.
+"""Optional provider adapters for RAG fallback and learner-initiated search.
 
 This service is intentionally server-side and opt-in. It is not a Codex MCP
 bridge. The deployed AISCL app calls only the search provider configured by an
-administrator, then passes short snippets back into the normal RAG context.
+administrator.
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ class WebSearchConfig:
     api_key: str
     base_url: str
     max_results: int
+    learner_enabled: bool = False
 
 
 def _as_bool(value: Optional[str], default: bool = False) -> bool:
@@ -76,6 +77,7 @@ class WebSearchService:
     async def get_config(self) -> WebSearchConfig:
         keys = [
             "web_search_enabled",
+            "web_search_learner_enabled",
             "web_search_provider",
             "web_search_key",
             "web_search_base_url",
@@ -96,6 +98,7 @@ class WebSearchService:
             api_key=api_key or "",
             base_url=(db_values.get("web_search_base_url") or settings.WEB_SEARCH_BASE_URL or "").strip(),
             max_results=_as_int(db_values.get("web_search_max_results"), settings.WEB_SEARCH_MAX_RESULTS),
+            learner_enabled=_as_bool(db_values.get("web_search_learner_enabled"), settings.WEB_SEARCH_LEARNER_ENABLED),
         )
 
     @staticmethod
@@ -114,7 +117,12 @@ class WebSearchService:
         config = await self.get_config()
         if not config.enabled or not self.should_search(query):
             return []
+        return await self._search_provider(query, config, max_results)
 
+    async def search_for_learner(self, query: str, config: WebSearchConfig) -> List[Dict[str, Any]]:
+        return await self._search_provider(query, config)
+
+    async def _search_provider(self, query, config, max_results=None) -> List[Dict[str, Any]]:
         limit = min(max_results or config.max_results, config.max_results, 5)
         provider = config.provider
         if provider == "tavily":
@@ -129,14 +137,14 @@ class WebSearchService:
 
     async def test_search(self) -> Dict[str, Any]:
         config = await self.get_config()
-        if not config.enabled:
+        if not (config.enabled or config.learner_enabled):
             return {
                 "success": False,
                 "service": "web_search",
-                "error": "联网搜索未启用。请先打开 web_search_enabled。",
+                "error": "联网检索未启用。请先打开学生主动检索或 AI 联网兜底。",
                 "config": self.safe_summary(config),
             }
-        results = await self.search("AISCL web search connectivity test", max_results=2)
+        results = await self._search_provider("AISCL web search connectivity test", config, 2)
         if not results:
             return {
                 "success": False,
@@ -161,6 +169,7 @@ class WebSearchService:
             "has_key": bool(config.api_key),
             "max_results": config.max_results,
             "enabled": config.enabled,
+            "learner_enabled": config.learner_enabled,
         }
 
     @staticmethod

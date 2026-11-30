@@ -25,6 +25,7 @@ class WikiService:
             "summary": item.summary,
             "source_type": item.source_type,
             "source_id": item.source_id,
+            "source_url": getattr(item, "source_url", None),
             "source_event_ids": item.source_event_ids,
             "linked_item_ids": item.linked_item_ids,
             "created_by": item.created_by,

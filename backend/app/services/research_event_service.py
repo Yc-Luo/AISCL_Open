@@ -71,6 +71,9 @@ class ResearchEventService:
         "wiki_item_quoted": "wiki_quote",
         "retrieval_requested": "rag_query",
         "citation_attached": "rag_cite",
+        "learner_web_search": "web_search",
+        "learner_web_result_open": "web_open",
+        "learner_web_result_save": "web_save",
     }
 
     @staticmethod

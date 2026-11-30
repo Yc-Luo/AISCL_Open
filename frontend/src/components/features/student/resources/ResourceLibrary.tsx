@@ -14,6 +14,7 @@ import {
   MinusCircle,
   Music,
   Presentation,
+  Search,
   Trash2,
   TriangleAlert,
   UploadCloud,
@@ -24,6 +25,7 @@ import { wikiService } from '../../../../services/api/wiki'
 import { Resource } from '../../../../types'
 import { useAuthStore } from '../../../../stores/authStore'
 import SimpleDropzone from './SimpleDropzone'
+import LearnerWebSearch from './LearnerWebSearch'
 import { trackingService } from '../../../../services/tracking/TrackingService'
 import {
   Dialog,
@@ -65,6 +67,37 @@ interface PreviewState {
 }
 
 export default function ResourceLibrary({ projectId }: ResourceLibraryProps) {
+  const isStudent = useAuthStore((state) => state.user?.role === 'student')
+  if (!isStudent) return <ResourceFiles key={projectId} projectId={projectId} />
+  return <StudentResourceTabs key={projectId} projectId={projectId} />
+}
+
+function StudentResourceTabs({ projectId }: ResourceLibraryProps) {
+  const [mode, setMode] = useState<'files' | 'search'>('files')
+  const [searchOpened, setSearchOpened] = useState(false)
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div role="group" aria-label="小组资料视图" className="flex shrink-0 flex-wrap gap-1 border-b border-slate-200 px-3 py-1.5">
+        <Button type="button" variant={mode === 'files' ? 'secondary' : 'ghost'} size="sm" aria-pressed={mode === 'files'} className="gap-1.5" onClick={() => setMode('files')}>
+          <FileText className="h-4 w-4" />本组文件
+        </Button>
+        <Button type="button" variant={mode === 'search' ? 'secondary' : 'ghost'} size="sm" aria-pressed={mode === 'search'} className="gap-1.5" onClick={() => { setSearchOpened(true); setMode('search') }}>
+          <Search className="h-4 w-4" />网页检索
+        </Button>
+      </div>
+      <div className="min-h-0 flex-1" hidden={mode !== 'files'}>
+        <ResourceFiles projectId={projectId} />
+      </div>
+      {searchOpened && (
+        <div className="min-h-0 flex-1 overflow-y-auto" hidden={mode !== 'search'}>
+          <LearnerWebSearch projectId={projectId} />
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ResourceFiles({ projectId }: ResourceLibraryProps) {
   const [resources, setResources] = useState<Resource[]>([])
   const [loading, setLoading] = useState(true)
   const [uploading, setUploading] = useState(false)

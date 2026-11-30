@@ -5,6 +5,8 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
+LEARNER_WEB_EVENTS = frozenset({"learner_web_search", "learner_web_result_open", "learner_web_result_save"})
+
 
 class ResearchEventPayload(BaseModel):
     """Single research event payload."""
