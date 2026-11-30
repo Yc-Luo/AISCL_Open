@@ -1,143 +1,65 @@
-import React, { memo, useCallback } from 'react';
-import { Handle, Position, NodeProps } from 'reactflow';
-import { InquiryNodeData } from '../types';
-import { MessageSquare, ShieldCheck, ShieldAlert, Reply, Link as LinkIcon } from 'lucide-react';
+import { memo } from 'react';
+import { Handle, Position, type NodeProps } from 'reactflow';
+import { Link as LinkIcon } from 'lucide-react';
 import { cn } from '../../../lib/utils';
 import { useInquiryActions } from './InquiryContext';
 import ResourceImage from '../../../components/ui/ResourceImage';
+import type { InquiryNodeData, InquiryNodeType } from '../types';
+import { argumentCardStyles, parseInquirySource } from './whiteboardContent';
 
-interface BaseNodeProps {
-    nodeId: string;
-    nodeType: string;
-    children: React.ReactNode;
-    title: string;
-    icon: any;
-    colorClass: string;
-    selected?: boolean;
-    sourceUrl?: string;
-    sourceTitle?: string;
-    imageUrl?: string;
-}
+const handles = [
+    { prefix: 't', position: Position.Top, axis: 'left', target: '30%', source: '70%' },
+    { prefix: 'b', position: Position.Bottom, axis: 'left', target: '70%', source: '30%' },
+    { prefix: 'l', position: Position.Left, axis: 'top', target: '30%', source: '70%' },
+    { prefix: 'r', position: Position.Right, axis: 'top', target: '70%', source: '30%' },
+] as const;
 
-const BaseNode = ({
-    nodeId,
-    nodeType,
-    children,
-    title,
-    icon: Icon,
-    colorClass,
-    selected,
-    sourceUrl,
-    sourceTitle,
-    imageUrl
-}: BaseNodeProps) => {
-    const { trackInquiryResearchEvent } = useInquiryActions();
-
-    const handleSourceOpen = useCallback((e: React.MouseEvent<HTMLAnchorElement>) => {
-        e.stopPropagation();
-        trackInquiryResearchEvent('evidence_source_open', {
-            node_id: nodeId,
-            node_type: nodeType,
-            source_title: sourceTitle || null,
-            source_url_host: sourceUrl ? new URL(sourceUrl, window.location.origin).host : null,
-            has_image: Boolean(imageUrl),
-        });
-    }, [imageUrl, nodeId, nodeType, sourceTitle, sourceUrl, trackInquiryResearchEvent]);
+export const ArgumentNode = memo(({ id, type, data, selected, isConnectable }: NodeProps<InquiryNodeData>) => {
+    const { canEdit, trackInquiryResearchEvent } = useInquiryActions();
+    const { title, icon: Icon, color, surface } = argumentCardStyles[type as InquiryNodeType] ?? argumentCardStyles.note;
+    const source = parseInquirySource(data.sourceUrl);
+    const text = data.content ?? (data.label === title || data.imageUrl ? '' : data.label);
 
     return (
-    <div className={cn(
-        "px-4 py-3 rounded-xl border-2 bg-white/90 backdrop-blur-md shadow-lg transition-all min-w-[240px] max-w-[340px] group relative",
-        colorClass,
-        selected ? "ring-2 ring-offset-4 ring-indigo-500 scale-[1.02] shadow-xl" : "border-slate-200"
-    )}>
-        {/* 全向连接点 */}
-        <Handle type="target" position={Position.Top} id="t-t" style={{ left: '30%' }} className="w-2.5 h-2.5 bg-slate-300 border-2 border-white hover:scale-150 transition-transform" />
-        <Handle type="source" position={Position.Top} id="t-s" style={{ left: '70%' }} className="w-2.5 h-2.5 bg-slate-400 border-2 border-white hover:scale-150 transition-transform" />
-
-        <Handle type="target" position={Position.Bottom} id="b-t" style={{ left: '70%' }} className="w-2.5 h-2.5 bg-slate-300 border-2 border-white hover:scale-150 transition-transform" />
-        <Handle type="source" position={Position.Bottom} id="b-s" style={{ left: '30%' }} className="w-2.5 h-2.5 bg-slate-400 border-2 border-white hover:scale-150 transition-transform" />
-
-        <Handle type="target" position={Position.Left} id="l-t" style={{ top: '30%' }} className="w-2.5 h-2.5 bg-slate-300 border-2 border-white hover:scale-150 transition-transform" />
-        <Handle type="source" position={Position.Left} id="l-s" style={{ top: '70%' }} className="w-2.5 h-2.5 bg-slate-400 border-2 border-white hover:scale-150 transition-transform" />
-
-        <Handle type="target" position={Position.Right} id="r-t" style={{ top: '70%' }} className="w-2.5 h-2.5 bg-slate-300 border-2 border-white hover:scale-150 transition-transform" />
-        <Handle type="source" position={Position.Right} id="r-s" style={{ top: '30%' }} className="w-2.5 h-2.5 bg-slate-400 border-2 border-white hover:scale-150 transition-transform" />
-
-        <div className="flex items-center justify-between mb-2 pb-2 border-b border-slate-100">
-            <div className="flex items-center gap-2">
-                <div className={cn("p-1.5 rounded-lg shadow-sm font-bold", colorClass.replace('border-', 'bg-').split(' ')[0] + '/20')}>
-                    <Icon className={cn("w-4 h-4", colorClass.replace('border-', 'text-').split(' ')[0])} />
-                </div>
-                <span className="text-[10px] font-black uppercase tracking-widest text-slate-500">{title}</span>
+        <article className={cn(
+            'relative w-60 rounded-lg border bg-white shadow-sm',
+            surface.split(' ')[0],
+            selected && 'ring-2 ring-offset-2 ring-indigo-500',
+        )}>
+            {handles.flatMap(({ prefix, position, axis, target, source }) => ([
+                <Handle key={`${prefix}-t`} type="target" position={position} id={`${prefix}-t`}
+                    style={{ [axis]: target }} isConnectable={canEdit && isConnectable}
+                    className={cn('!h-2.5 !w-2.5 !border-2 !border-white !bg-slate-500', !canEdit && 'opacity-0')} />,
+                <Handle key={`${prefix}-s`} type="source" position={position} id={`${prefix}-s`}
+                    style={{ [axis]: source }} isConnectable={canEdit && isConnectable}
+                    className={cn('!h-2.5 !w-2.5 !border-2 !border-white !bg-indigo-500', !canEdit && 'opacity-0')} />,
+            ]))}
+            <div className={cn('flex items-center gap-2 rounded-t-[7px] border-b px-3 py-2 text-xs font-semibold', color, surface)}>
+                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />{title}
             </div>
-            {selected && <div className="w-2 h-2 rounded-full bg-indigo-500 animate-pulse" />}
-        </div>
-
-        <div className="text-sm text-slate-700 leading-relaxed break-words font-medium mb-2">
-            {imageUrl ? (
-                <div className="rounded-lg overflow-hidden border border-slate-100 bg-slate-50 mb-2">
-                    <ResourceImage src={imageUrl} alt="素材图片" className="w-full h-auto object-contain max-h-[300px]" loading="lazy" />
-                </div>
-            ) : null}
-            {children}
-        </div>
-
-        {sourceUrl && (
-            <a
-                href={sourceUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="mt-2 pt-2 border-t border-slate-50 flex items-center gap-1.5 text-[10px] text-blue-500 hover:text-blue-600 transition-colors group/link"
-                onClick={handleSourceOpen}
-            >
-                <LinkIcon className="w-3" />
-                <span className="truncate max-w-[200px]">{sourceTitle || '查看素材来源'}</span>
-            </a>
-        )}
-    </div>
+            <div className="space-y-2 px-3 py-2">
+                {data.imageUrl && (
+                    <ResourceImage src={data.imageUrl} alt={data.sourceTitle || '素材图片'} loading="lazy" draggable={false}
+                        className="aspect-[4/3] w-full rounded border border-slate-100 bg-slate-50 object-contain text-xs text-slate-500" />
+                )}
+                {text ? (
+                    <p className="line-clamp-8 whitespace-pre-wrap break-words text-sm leading-5 text-slate-800">{text}</p>
+                ) : !data.imageUrl && <p className="text-xs text-slate-500">暂无内容</p>}
+                {source && (
+                    <a href={source.href} target="_blank" rel="noopener noreferrer"
+                        className="nodrag nopan flex items-center gap-1.5 border-t border-slate-100 pt-1.5 text-xs text-blue-700 hover:underline"
+                        onClick={event => {
+                            event.stopPropagation();
+                            trackInquiryResearchEvent('evidence_source_open', {
+                                node_id: id, node_type: type, source_title: data.sourceTitle || null,
+                                source_url_host: source.host, has_image: Boolean(data.imageUrl),
+                            });
+                        }}>
+                        <LinkIcon className="h-3 w-3 shrink-0" />
+                        <span className="truncate">{data.sourceTitle || '查看素材来源'}</span>
+                    </a>
+                )}
+            </div>
+        </article>
     );
-};
-
-export const ClaimNode = memo(({ id, data, selected }: NodeProps<InquiryNodeData>) => (
-    <BaseNode
-        nodeId={id}
-        nodeType="claim"
-        title="核心主张" icon={MessageSquare} colorClass="border-blue-400 bg-blue-50/50" selected={selected}
-        sourceUrl={data.sourceUrl} sourceTitle={data.sourceTitle} imageUrl={data.imageUrl}
-    >
-        {data.content || data.label}
-    </BaseNode>
-));
-
-export const EvidenceNode = memo(({ id, data, selected }: NodeProps<InquiryNodeData>) => (
-    <BaseNode
-        nodeId={id}
-        nodeType="evidence"
-        title="有力证据" icon={ShieldCheck} colorClass="border-emerald-400 bg-emerald-50/50" selected={selected}
-        sourceUrl={data.sourceUrl} sourceTitle={data.sourceTitle} imageUrl={data.imageUrl}
-    >
-        {data.content || data.label}
-    </BaseNode>
-));
-
-export const CounterNode = memo(({ id, data, selected }: NodeProps<InquiryNodeData>) => (
-    <BaseNode
-        nodeId={id}
-        nodeType="counter-argument"
-        title="相反观点" icon={ShieldAlert} colorClass="border-rose-400 bg-rose-50/50" selected={selected}
-        sourceUrl={data.sourceUrl} sourceTitle={data.sourceTitle} imageUrl={data.imageUrl}
-    >
-        {data.content || data.label}
-    </BaseNode>
-));
-
-export const RebuttalNode = memo(({ id, data, selected }: NodeProps<InquiryNodeData>) => (
-    <BaseNode
-        nodeId={id}
-        nodeType="rebuttal"
-        title="有力回击" icon={Reply} colorClass="border-amber-400 bg-amber-50/50" selected={selected}
-        sourceUrl={data.sourceUrl} sourceTitle={data.sourceTitle} imageUrl={data.imageUrl}
-    >
-        {data.content || data.label}
-    </BaseNode>
-));
+});

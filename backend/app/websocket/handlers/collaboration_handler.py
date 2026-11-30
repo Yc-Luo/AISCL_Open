@@ -7,7 +7,6 @@ import asyncio
 from datetime import datetime
 
 from app.core.db.mongodb import mongodb
-from app.services.inquiry_service import inquiry_service
 from app.repositories.document import Document
 from app.repositories.collaboration_snapshot import CollaborationSnapshot
 from app.services.collaboration_service import collaboration_service
@@ -32,10 +31,9 @@ async def sync_yjs_state(sio, sid, room_id: str, module: str):
     
     try:
         if module == "inquiry":
-            # Extract clean project ID for DB query
-            project_id = room_id.replace("inquiry:", "")
-            from app.services.inquiry_service import inquiry_service
-            state_data = await inquiry_service.load_latest_snapshot(project_id)
+            # The inquiry room carries committed revision notifications, not editable snapshots.
+            await sio.emit('sync_ready', {'room_id': room_id, 'module': module}, room=sid)
+            return
         elif module == "document":
             doc_id = room_id.replace("doc:", "")
             from app.repositories.document import Document
@@ -65,6 +63,8 @@ async def handle_collaboration_op(sio, sid, data: Dict[str, Any], user_id: str, 
     Handle general collaboration operations (Yjs awareness, updates, etc).
     Modules: whiteboard, document, inquiry
     """
+    if module == "inquiry":
+        return
     # Broadcast to room
     room_id = data.get("room_id") or data.get("roomId")
     if not room_id:

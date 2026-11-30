@@ -1,8 +1,8 @@
 /**
- * Inquiry Store - Y.js 状态的只读镜像
+ * Inquiry Store - 当前小组白板的只读展示状态
  * 
  * 设计原则：
- * 1. 此 Store 是 Y.js 共享状态的只读缓存
+ * 1. 此 Store 是服务端版本与待提交操作的展示镜像
  * 2. 只有 useInquirySync 可以写入此 Store
  * 3. UI 组件只能读取，不能直接修改
  */
@@ -36,11 +36,6 @@ export const useInquiryStore = create<InquiryStore>((set) => ({
     projectId: null,
 
     setFullState: (nodes, edges, scrapbook, projectId) => {
-        console.log('[InquiryStore] setFullState called:', {
-            nodesCount: nodes.length,
-            edgesCount: edges.length,
-            projectId
-        });
         set((state) => ({
             nodes,
             edges,

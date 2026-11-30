@@ -1,24 +1,101 @@
 """Inquiry space snapshot API routes."""
 
 import base64
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, status, Request
-from pydantic import BaseModel, Field
+import logging
+from bson import ObjectId
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.api.v1.auth import get_current_user
 from app.core.datetime_utils import utc_isoformat
-from app.core.permissions import check_project_member_permission, get_user_role_in_project_sync, can_edit_collaboration
+from app.core.permissions import can_edit_project_content, check_project_member_permission
+from app.core.schemas.inquiry_board import BoardMutation
 from app.repositories.project import Project
+from app.repositories.resource import Resource
 from app.repositories.user import User
-from app.services.inquiry_service import inquiry_service
-from app.services.activity_service import activity_service
+from app.services.inquiry_service import BoardTooLarge, BoardWriteBusy, inquiry_service
 
 router = APIRouter(prefix="/inquiry", tags=["inquiry"])
+logger = logging.getLogger(__name__)
 
-class SnapshotRequest(BaseModel):
-    """Request model for manual snapshot creation."""
-    data: str = Field(..., description="Base64-encoded binary snapshot data from Y.js")
-    base_version: Optional[int] = Field(default=None, description="Client-side latest snapshot version")
+
+async def _board_project(project_id: str, user: User) -> Project:
+    project = await Project.get(project_id) if ObjectId.is_valid(project_id) else None
+    if not project:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    if (
+        user.role == "student" and project.course_id is not None and project.course_id != user.class_id
+    ) or not await check_project_member_permission(user, project):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No permission")
+    return project
+
+
+async def _can_edit_board(project: Project, user: User) -> bool:
+    return not project.is_archived and await can_edit_project_content(user, project)
+
+
+def _board_response(snapshot, *, can_edit: bool, known_version: int | None = None) -> dict:
+    version = snapshot.snapshot_version if snapshot else 0
+    return {
+        "version": version,
+        "updated_at": utc_isoformat(snapshot.created_at) if snapshot else None,
+        "can_edit": can_edit,
+        "board": inquiry_service.read_board(snapshot) if version != known_version else None,
+    }
+
+
+@router.get("/projects/{project_id}/board")
+async def get_board(
+    project_id: str,
+    known_version: int | None = Query(None, ge=0),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    project = await _board_project(project_id, current_user)
+    snapshot = await inquiry_service.load_latest_snapshot_record(project_id)
+    return _board_response(snapshot, can_edit=await _can_edit_board(project, current_user), known_version=known_version)
+
+
+@router.post("/projects/{project_id}/board")
+async def change_board(
+    project_id: str,
+    mutation: BoardMutation,
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    project = await _board_project(project_id, current_user)
+    if not await _can_edit_board(project, current_user):
+        raise HTTPException(status_code=403, detail="Board is read-only")
+
+    image_ids = {
+        ObjectId(change.data.imageUrl.split("/")[-2])
+        for change in mutation.changes
+        if change.action in {"node_create", "node_update", "card_create"} and change.data and change.data.imageUrl
+    }
+    if image_ids:
+        images = await Resource.find({
+            "_id": {"$in": list(image_ids)}, "project_id": project_id,
+            "mime_type": {"$in": ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"]},
+        }).to_list()
+        if len(images) != len(image_ids):
+            raise HTTPException(status_code=422, detail="Board images must belong to this group")
+
+    try:
+        snapshot = await inquiry_service.change_board(project_id, mutation, str(current_user.id), current_user.username)
+    except BoardTooLarge as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except BoardWriteBusy as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    # Peers pull the authorized revision; no uncommitted client payload is broadcast.
+    try:
+        from app.websocket.socketio_server import sio
+
+        room_id = f"inquiry:{project_id}"
+        await sio.emit("operation", {
+            "id": f"board:{project_id}:{snapshot.snapshot_version}", "module": "inquiry", "type": "update",
+            "roomId": room_id, "version": snapshot.snapshot_version, "data": {"board_version": snapshot.snapshot_version},
+        }, room=room_id)
+    except Exception:
+        logger.warning("Board revision %s saved but notification failed", project_id, exc_info=True)
+    return _board_response(snapshot, can_edit=True)
 
 @router.get(
     "/projects/{project_id}/snapshot",
@@ -34,12 +111,7 @@ async def get_inquiry_snapshot(
     current_user: User = Depends(get_current_user),
 ) -> dict:
     """Get latest inquiry space snapshot."""
-    project = await Project.get(project_id)
-    if not project:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
-
-    if not await check_project_member_permission(current_user, project):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No permission")
+    await _board_project(project_id, current_user)
 
     try:
         snapshot = await inquiry_service.load_latest_snapshot_record(project_id)
@@ -66,55 +138,8 @@ async def get_inquiry_snapshot(
 )
 async def save_inquiry_snapshot(
     project_id: str,
-    request: SnapshotRequest,
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    """Save inquiry space snapshot."""
-    project = await Project.get(project_id)
-    if not project:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
-
-    if not await check_project_member_permission(current_user, project):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No permission")
-
-    user_role = get_user_role_in_project_sync(current_user, project)
-    if not can_edit_collaboration(user_role):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only editors can save")
-
-    try:
-        binary_data = base64.b64decode(request.data)
-    except Exception:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid base64")
-
-    try:
-        snapshot_id = await inquiry_service.save_snapshot(
-            project_id,
-            binary_data,
-            base_version=request.base_version,
-            created_by=str(current_user.id),
-        )
-    except ValueError as error:
-        if str(error).startswith("snapshot_conflict:"):
-            latest_version = int(str(error).split(":", 1)[1])
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={"message": "Inquiry snapshot has been updated by another member", "latest_version": latest_version},
-            )
-        raise
-
-    await activity_service.log_activity(
-        project_id=project_id,
-        user_id=str(current_user.id),
-        module="inquiry",
-        action="save",
-        target_id=project_id
-    )
-
-    latest = await inquiry_service.load_latest_snapshot_record(project_id)
-    return {
-        "message": "Saved",
-        "snapshot_id": snapshot_id,
-        "version": latest.snapshot_version if latest else None,
-        "updated_at": utc_isoformat(latest.created_at) if latest else None,
-        "updated_by": latest.created_by if latest else None,
-    }
+    """Protect committed changes from outdated tabs using full snapshot writes."""
+    await _board_project(project_id, current_user)
+    raise HTTPException(status_code=409, detail="Reload to edit the shared board")

@@ -13,6 +13,7 @@ class InquirySnapshot(Document):
     data: bytes  # 保持与白板一致，使用 Y.js 更新向量
     snapshot_version: int = Field(default=1)
     snapshot_type: str = Field(default="inquiry")
+    mutation_id: Optional[str] = None
     compressed: bool = Field(default=False)
     created_by: Optional[str] = Field(default=None, index=True)
     created_at: datetime = Field(default_factory=datetime.utcnow)
@@ -23,5 +24,6 @@ class InquirySnapshot(Document):
         indexes = [
             [("project_id", 1)],
             [("project_id", 1), ("snapshot_version", -1)],
+            [("project_id", 1), ("mutation_id", 1)],
             [("created_at", 1)],
         ]
