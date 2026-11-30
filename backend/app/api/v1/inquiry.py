@@ -77,8 +77,15 @@ async def change_board(
         if len(images) != len(image_ids):
             raise HTTPException(status_code=422, detail="Board images must belong to this group")
 
+    version = project.experiment_version or {}
+    stage_id, version_name = version.get("current_stage"), version.get("version_name")
     try:
-        snapshot = await inquiry_service.change_board(project_id, mutation, str(current_user.id), current_user.username)
+        snapshot = await inquiry_service.change_board(
+            project_id, mutation, str(current_user.id), current_user.username,
+            stage_id=stage_id if isinstance(stage_id, str) else None,
+            experiment_version_id=version_name if isinstance(version_name, str) else None,
+            actor_type=current_user.role,
+        )
     except BoardTooLarge as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except BoardWriteBusy as exc:

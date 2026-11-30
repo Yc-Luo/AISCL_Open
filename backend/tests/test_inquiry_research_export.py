@@ -1,0 +1,127 @@
+"""Exercise the board write, real Mongo projection, queued ZIP and ticket download together."""
+
+import asyncio
+import csv
+import io
+import json
+import os
+import zipfile
+from uuid import uuid4
+
+import pytest
+from beanie import init_beanie
+from fastapi import FastAPI, Header
+from httpx import ASGITransport, AsyncClient
+from motor.motor_asyncio import AsyncIOMotorClient
+
+from app.api.v1 import course_exports, inquiry
+from app.repositories.chat_log import ChatLog
+from app.repositories.collaboration_snapshot import CollaborationSnapshot
+from app.repositories.course import Course
+from app.repositories.document import Document, DocumentVersion
+from app.repositories.export_job import ExportJob
+from app.repositories.inquiry_snapshot import InquirySnapshot
+from app.repositories.project import Project
+from app.repositories.research_event import ResearchEvent
+from app.repositories.resource import Resource
+from app.repositories.task import Task
+from app.repositories.task_submission_artifact import TaskSubmissionArtifact
+from app.repositories.user import User
+from app.repositories.wiki_item import WikiItem
+from app.services import teacher_course_export_archive, teacher_course_exports
+
+
+@pytest.mark.asyncio
+async def test_teacher_can_download_and_replay_the_persisted_whiteboard(monkeypatch, tmp_path):
+    uri = os.getenv("COURSE_TEST_MONGODB_URI") or os.getenv("CHAT_TEST_MONGODB_URI")
+    if not uri:
+        pytest.skip("Whiteboard ZIP replay requires test MongoDB")
+    mongo = AsyncIOMotorClient(uri, serverSelectionTimeoutMS=3000)
+    db = mongo[f"whiteboard_export_{uuid4().hex}"]
+    try:
+        await init_beanie(database=db, document_models=[
+            ChatLog, CollaborationSnapshot, Course, Document, DocumentVersion, ExportJob, InquirySnapshot,
+            Project, ResearchEvent, Resource, Task, TaskSubmissionArtifact, User, WikiItem,
+        ])
+        teacher = await User(username="teacher", role="teacher", email="teacher@example.test", password_hash="unused").insert()
+        course = await Course(name="Research course", teacher_id=str(teacher.id), semester="2026", invite_code="BOARD").insert()
+        student = await User(username="student", role="student", email="student@example.test", password_hash="unused",
+                             class_id=str(course.id)).insert()
+        await course.set({Course.students: [str(student.id)]})
+        group = await Project(name="Inquiry group", course_id=str(course.id), owner_id=str(student.id),
+                              experiment_version={"current_stage": "meaning_exploration", "version_name": "class-v1"}).insert()
+        await InquirySnapshot(project_id=str(group.id), data=json.dumps({
+            "nodes": [{"id": "claim", "type": "claim", "position": {"x": 0, "y": 0},
+                       "data": {"content": "Opening claim"}}], "edges": [], "scrapbook": [],
+        }).encode()).insert()
+
+        async def current_actor(x_actor: str = Header("teacher")):
+            return {"student": student, "teacher": teacher}[x_actor]
+
+        app = FastAPI()
+        app.include_router(inquiry.router, prefix="/api/v1")
+        app.include_router(course_exports.router, prefix="/api/v1")
+        app.dependency_overrides[inquiry.get_current_user] = current_actor
+        monkeypatch.setattr(teacher_course_exports, "EXPORT_DIR", tmp_path)
+        monkeypatch.setattr(teacher_course_export_archive.mongodb, "get_database", lambda: db)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            board_endpoint = f"/api/v1/inquiry/projects/{group.id}/board"
+            for mutation_id, batch in [
+                ("add", [
+                    {"action": "node_create", "id": "evidence", "type": "evidence", "position": {"x": 1, "y": 2},
+                     "data": {"content": "Selected evidence"}},
+                    {"action": "edge_create", "id": "edge", "source": "evidence", "target": "claim", "relation": "supports"},
+                ]),
+                ("edit", [{"action": "node_update", "id": "claim", "data": {"content": "Revised claim"}}]),
+                ("delete", [{"action": "node_delete", "id": "evidence"}]),
+            ]:
+                saved = await client.post(
+                    board_endpoint, json={"mutation_id": mutation_id, "changes": batch}, headers={"X-Actor": "student"},
+                )
+                assert saved.status_code == 200, saved.text
+
+            jobs = f"/api/v1/courses/{course.id}/export-jobs"
+            denied = await client.post(jobs, json={"profile": "research"}, headers={"X-Actor": "student"})
+            assert denied.status_code == 403
+            created = await client.post(jobs, json={"profile": "research", "project_ids": [str(group.id)]})
+            assert created.status_code == 202, created.text
+            job = f"{jobs}/{created.json()['id']}"
+            for _ in range(150):
+                state = (await client.get(job)).json()
+                if state["status"] not in {"queued", "running"}:
+                    break
+                await asyncio.sleep(0.02)
+            assert state["status"] == "completed", state
+            ticket = await client.post(f"{job}/download-ticket")
+            assert ticket.status_code == 200, ticket.text
+            download = await client.get(ticket.json()["download_url"])
+            assert download.status_code == 200 and download.headers["content-type"] == "application/zip"
+
+        with zipfile.ZipFile(io.BytesIO(download.content)) as result:
+            def read(path):
+                return list(csv.DictReader(io.StringIO(result.read(path).decode("utf-8-sig"))))
+
+            case = read("groups.csv")[0]["case_id"]
+            prefix = f"groups/{case}"
+            rows = read(f"{prefix}/inquiry_objects.csv")
+            changes = read(f"{prefix}/inquiry_changes.csv")
+            before_and_after = [{row["object_id"]: row["content"] for row in rows if row["checkpoint"] == checkpoint}
+                                for checkpoint in ("opening", "closing")]
+            replay, closing = before_and_after
+            for change in changes:
+                key = change["object_id"]
+                if change["before_state"]:
+                    assert replay[key] == json.loads(change["before_state"]).get("content", "")
+                if change["after_state"]:
+                    replay[key] = json.loads(change["after_state"]).get("content", "")
+                else:
+                    del replay[key]
+            assert replay == closing == {"inquiry_node:claim": "Revised claim"}
+            assert len(changes) == 5
+            assert {row["stage_id"] for row in changes} == {"meaning_exploration"}
+            assert {row["experiment_version_id"] for row in changes} == {"class-v1"}
+            assert [row["event_id"] for row in read(f"{prefix}/event_sequence.csv")] == [row["event_id"] for row in changes]
+    finally:
+        await teacher_course_exports.stop_teacher_exports()
+        await mongo.drop_database(db.name)
+        mongo.close()

@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import zipfile
+import zlib
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -47,7 +48,11 @@ def _matches(row, query):
                 return False
             if op == "$lt" and (actual is None or actual >= value):
                 return False
-            assert op in {"$in", "$nin", "$ne", "$gte", "$lt"}
+            if op == "$lte" and (actual is None or actual > value):
+                return False
+            if op == "$type" and not isinstance(actual, {"array": list, "binData": bytes}[value]):
+                return False
+            assert op in {"$in", "$nin", "$ne", "$gte", "$lt", "$lte", "$type"}
     return True
 
 
@@ -73,19 +78,32 @@ def store(monkeypatch):
     calls = []
 
     def collection(model):
+        def selected(query, sort):
+            rows = [row for row in records[model] if _matches(row, query)]
+            for key, direction in reversed(sort):
+                rows.sort(key=lambda row: row.get(key), reverse=direction < 0)
+            return rows
+
         def find(query, fields):
             calls.append((model, query, fields))
+            order = []
+
+            def sort(key, direction):
+                order.append((key, direction))
+                return cursor
 
             async def to_list(length):
-                return [
-                    _project(row, fields)
-                    for row in records[model]
-                    if _matches(row, query)
-                ]
+                return [_project(row, fields) for row in selected(query, order)][:length]
 
-            return SimpleNamespace(to_list=to_list)
+            cursor = SimpleNamespace(to_list=to_list, sort=sort)
+            return cursor
 
-        return SimpleNamespace(find=find)
+        async def find_one(query, fields, sort):
+            calls.append((model, query, fields))
+            rows = selected(query, sort)
+            return _project(rows[0], fields) if rows else None
+
+        return SimpleNamespace(find=find, find_one=find_one)
 
     for model in (
         builder.ChatLog,
@@ -448,6 +466,110 @@ async def test_research_export_joins_search_click_and_saved_source(store, classr
         assert search["result_count"] == "2" and opened["result_rank"] == "1"
         assert saved["object_id"] == card["object_id"]
         assert card["source_url"] == "https://example.test/paper"
+
+
+async def test_board_export_replays_confirmed_changes_and_keeps_observations_separate(store, classroom, tmp_path):
+    scope = {"project_id": classroom.project}
+    other_group = store.add(builder.Project, course_id=str(classroom.course.id), name="Other group")
+    foreign_image = store.add(builder.Resource, project_id=other_group)
+    own_image = store.add(builder.Resource, **scope)
+    node = {
+        "id": "claim", "type": "claim", "position": {"x": 5, "y": 6},
+        "data": {"label": "Legacy title", "content": "Opening claim", "authorId": classroom.student,
+                 "authorName": "SECRET DIRECT NAME", "sourceUrl": "https://example.test/paper?token=DO_NOT_EXPORT",
+                 "imageUrl": f"/api/v1/storage/resources/{foreign_image}/view",
+                 "extra": "SECRET EXTRA FIELD"},
+    }
+    argument = {
+        "id": "evidence", "type": "evidence", "position": {"x": 20, "y": 30},
+        "data": {"content": "Field notes", "sourceRef": "card-1", "authorId": classroom.idle,
+                 "imageUrl": f"/api/v1/storage/resources/{own_image}/view"},
+    }
+    material = {"id": "card-1", "type": "text", "content": "Group material"}
+    edge = {"id": "claim-edge", "source": "evidence", "target": "claim", "data": {"label": "supports"}}
+    revised = {**node, "data": {**node["data"], "content": "Revised claim"}}
+    context = {**scope, "created_by": classroom.student, "actor_type": "student", "experiment_version_id": "design-v2"}
+
+    def save(version, timestamp, nodes, edges=(), cards=(), **kwargs):
+        return store.add(
+            builder.InquirySnapshot, **context, snapshot_type="inquiry", snapshot_version=version,
+            created_at=timestamp, compressed=True,
+            data=zlib.compress(json.dumps({"nodes": nodes, "edges": edges, "scrapbook": cards}).encode()),
+            **kwargs,
+        )
+
+    def change(kind, action, before=None, after=None):
+        return {"kind": kind, "action": action, "object_id": (after or before)["id"], "before": before, "after": after}
+
+    opening = save(1, START - timedelta(seconds=1), [node], cards=[material])
+    added = save(2, START, [node, argument], [edge], [material], stage_id="inquiry", committed_changes=[
+        change("node", "create", after=argument), change("edge", "create", after=edge),
+    ])
+    save(3, START + timedelta(seconds=1), [revised, argument], [edge], [material],
+         stage_id="argumentation", committed_changes=[change("node", "update", before=node, after=revised)])
+    closing = save(4, START + timedelta(seconds=2), [revised], cards=[material], stage_id="argumentation", committed_changes=[
+        change("node", "delete", before=argument), change("edge", "delete", before=edge),
+    ])
+    save(5, END, [], committed_changes=[change("node", "delete", before=revised)])
+    store.add(builder.InquirySnapshot, project_id=other_group, created_at=START, snapshot_version=6,
+              committed_changes=[change("node", "create", after={**node, "id": "foreign"})])
+    for flags in ({}, {"visibility": "private"}):
+        store.add(
+            builder.ResearchEvent, **scope, actor_type="student", user_id=classroom.idle, stage_id="inquiry",
+            event_time=START, event_domain="inquiry_structure", event_type="node_add",
+            payload={"node_id": "evidence", "text": "DO NOT EXPORT PAYLOAD", **flags},
+        )
+    store.add(
+        builder.WikiItem, **scope, created_by=classroom.student, updated_at=START, stage_id="inquiry",
+        source_type="inquiry", source_id="evidence", item_type="evidence", title="Derived entry",
+    )
+
+    data = await collect(classroom, "research", from_date=DAY, through_date=DAY)
+    path = tmp_path / "whiteboard.zip"
+    builder.write_teacher_export(str(path), classroom.course, data, profile="research", include_files=False)
+    with zipfile.ZipFile(path) as archive:
+        case = _csv(archive, "groups.csv")[0]["case_id"]
+        tables = {name: _csv(archive, f"groups/{case}/{name}.csv") for name in (
+            "inquiry_checkpoints", "inquiry_objects", "inquiry_changes", "event_sequence", "inquiry_observations", "knowledge",
+        )}
+        assert json.loads(archive.read("manifest.json"))["schema_version"] == 2
+        assert [row["revision_id"] for row in tables["inquiry_checkpoints"]] == [f"inquiry:{opening}", f"inquiry:{closing}"]
+        changes = tables["inquiry_changes"]
+        assert [(row["object_id"], row["action"]) for row in changes] == [
+            ("inquiry_node:evidence", "create"), ("inquiry_edge:claim-edge", "create"),
+            ("inquiry_node:claim", "update"), ("inquiry_node:evidence", "delete"), ("inquiry_edge:claim-edge", "delete"),
+        ]
+        assert [row["event_id"] for row in tables["event_sequence"]] == [row["event_id"] for row in changes]
+        assert changes[1]["revision_id"] == f"inquiry:{added}"
+        assert changes[1]["source_node_id"] == "inquiry_node:evidence"
+        assert json.loads(changes[2]["changed_fields"]) == ["content"]
+        assert json.loads(changes[3]["before_state"])["image_resource_id"] == f"resource:{own_image}"
+        assert json.loads(changes[3]["before_state"])["source_object_id"] == "inquiry_material:card-1"
+        assert changes[3]["after_state"] == ""
+        assert tables["knowledge"][0]["source_id"] == "inquiry_node:evidence"
+        assert [row["object_id"] for row in tables["inquiry_observations"]] == ["inquiry_node:evidence"]
+        for name in archive.namelist():
+            contents = archive.read(name).decode("utf-8-sig")
+            assert not any(value in contents for value in (
+                "DO_NOT_EXPORT", "DO NOT EXPORT PAYLOAD", "SECRET DIRECT NAME", "SECRET EXTRA FIELD",
+                classroom.student, foreign_image, "inquiry_node:foreign",
+            ))
+
+    filtered = _tables(await collect(classroom, "research", from_date=DAY, through_date=DAY, stage_id="meaning_exploration"))
+    assert filtered["inquiry_checkpoints"] == filtered["inquiry_objects"] == []
+    assert {row["revision_id"] for row in filtered["inquiry_changes"]} == {f"inquiry:{added}"}
+    assert all(row["stage_id"] == "meaning_exploration" for row in filtered["event_sequence"])
+    # Only the two checkpoint queries need the blob; history uses a separate delta projection.
+    blobs = [fields for model, _, fields in store.calls if model is builder.InquirySnapshot and "data" in fields]
+    assert len(blobs) == 2
+
+
+async def test_unreadable_legacy_checkpoint_does_not_fail_research_export(store, classroom):
+    store.add(builder.InquirySnapshot, project_id=classroom.project, data=b"not a valid board",
+              created_at=START, snapshot_version=1, compressed=True)
+    table = _tables(await collect(classroom, "research", from_date=DAY, through_date=DAY))
+    assert [row["status"] for row in table["inquiry_checkpoints"]] == ["unreadable"]
+    assert table["inquiry_objects"] == table["inquiry_changes"] == table["event_sequence"] == []
 
 
 async def test_research_document_protocol_updates_are_public_metadata_only(

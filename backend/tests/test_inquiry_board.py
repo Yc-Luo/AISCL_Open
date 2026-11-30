@@ -64,8 +64,10 @@ async def test_board_merges_two_students_and_recovers_the_persisted_graph(board_
     unrelated = await Resource(filename="photo.png", file_key="example", size=8, url="", mime_type="image/png",
                                project_id=str(other.id), uploaded_by=actors["outsider"].id).insert()
     legacy_node = {"id": "existing", "type": "claim", "position": {"x": 1, "y": 2}, "data": {"label": "Legacy claim"}}
-    await InquirySnapshot(project_id=str(group.id), snapshot_version=3,
-                          data=json.dumps({"nodes": [legacy_node], "edges": [], "scrapbook": []}).encode()).insert()
+    await board_db["inquiry_snapshots"].insert_one({
+        "project_id": str(group.id), "snapshot_version": 3,
+        "data": json.dumps({"nodes": [legacy_node], "edges": [], "scrapbook": []}).encode(),
+    })
     emit = AsyncMock()
     monkeypatch.setattr(sio, "emit", emit)
     endpoint = f"/inquiry/projects/{group.id}/board"
@@ -126,3 +128,135 @@ async def test_board_merges_two_students_and_recovers_the_persisted_graph(board_
         assert (await client.post(endpoint, json=_mutation("archived", _create("new", "note", "no")))).status_code == 403
         actors["a"].class_id = str(ObjectId())
         assert (await client.get(endpoint)).status_code == 403
+
+    revisions = await InquirySnapshot.find({"project_id": str(group.id)}).sort("snapshot_version").to_list()
+    assert [revision.snapshot_version for revision in revisions] == list(range(3, 12))
+    assert revisions[0].committed_changes is None
+    assert revisions[0].stage_id is None
+    assert revisions[0].experiment_version_id is None
+    assert revisions[0].actor_type is None
+    assert all(revision.actor_type == "student" for revision in revisions[1:])
+    assert all(revision.stage_id is None and revision.experiment_version_id is None for revision in revisions[1:])
+    assert sum(revision.mutation_id == "edit-claim" for revision in revisions) == 1
+    previous_claim = legacy_node
+    for revision in revisions[4:6]:
+        assert revision.mutation_id in {"edit-claim", "move-claim"}
+        (effect,) = revision.committed_changes
+        assert (effect["kind"], effect["object_id"], effect["action"]) == ("node", "existing", "update")
+        assert effect["before"] == previous_claim
+        previous_claim = effect["after"]
+    assert previous_claim["data"]["content"] == "Revised claim"
+    assert previous_claim["position"] == {"x": 80, "y": 90}
+    assert revisions[-1].committed_changes == [
+        {"kind": "node", "object_id": "evidence", "action": "delete", "before": nodes["evidence"], "after": None},
+        {"kind": "edge", "object_id": "edge-proof", "action": "delete", "before": board["edges"][0], "after": None},
+    ]
+
+
+async def test_board_stores_final_delta_and_trusted_context_in_the_revision(board_db, monkeypatch):
+    actors = {
+        key: SimpleNamespace(id=str(ObjectId()), role=role, class_id=None, username=key)
+        for key, role in (("a", "student"), ("teacher", "teacher"))
+    }
+    group = await Project(
+        name="Versioned board", owner_id=actors["a"].id,
+        members=[{"user_id": actors["teacher"].id, "role": "editor"}],
+        experiment_version={"current_stage": "inquiry", "version_name": "fixture-v1"},
+    ).insert()
+    monkeypatch.setattr(sio, "emit", AsyncMock())
+    endpoint = f"/inquiry/projects/{group.id}/board"
+    snapshots = board_db["inquiry_snapshots"]
+
+    def connect(key, source):
+        return {"action": "edge_create", "id": key, "source": source, "target": "claim.1", "relation": "supports"}
+
+    async with AsyncClient(transport=ASGITransport(app=_app(actors)), base_url="http://test") as client:
+        seed = _mutation(
+            "seed",
+            _create("proof:1", "evidence", "Proof"),
+            _create("note", "note", "Note"),
+            _create("claim.1", "claim", "Original"),
+            connect("proof:1", "proof:1"),
+            connect("edge-update", "note"),
+            {"action": "card_create", "id": "claim.1", "type": "text", "data": {"content": "Material"}},
+        )
+        initial, retry = await asyncio.gather(client.post(endpoint, json=seed), client.post(endpoint, json=seed))
+        assert initial.status_code == retry.status_code == 200
+        assert initial.json()["version"] == retry.json()["version"] == 1
+        assert set(initial.json()) == {"version", "updated_at", "can_edit", "board"}
+        before = initial.json()["board"]
+
+        await group.set({Project.experiment_version: {"current_stage": "review", "version_name": "fixture-v2"}})
+        batch = _mutation(
+            "edit",
+            {"action": "node_update", "id": "claim.1", "data": {"content": "Intermediate"}},
+            {"action": "node_delete", "id": "proof:1"},
+            {"action": "edge_delete", "id": "proof:1"},
+            {"action": "edge_update", "id": "edge-update", "relation": "refutes"},
+            {"action": "card_delete", "id": "claim.1"},
+            _create("new", "note", "Draft"),
+            {"action": "node_update", "id": "new", "data": {"content": "Final note"}},
+            _create("temp", "note", "Transient"),
+            {"action": "node_delete", "id": "temp"},
+            {"action": "node_update", "id": "claim.1", "data": {"content": "Final", "label": None}},
+        )
+        teacher = {"X-Actor": "teacher"}
+        spoofed = await client.post(endpoint, headers=teacher, json={
+            **batch, "stage_id": "untrusted", "experiment_version_id": "untrusted", "actor_type": "student",
+        })
+        assert spoofed.status_code == 422
+        edit = await client.post(endpoint, headers=teacher, json=batch)
+        assert edit.status_code == 200, edit.text
+        assert edit.json()["version"] == 2
+        after = edit.json()["board"]
+
+        no_op = await client.post(endpoint, json=_mutation(
+            "empty-delta",
+            {"action": "node_update", "id": "claim.1", "data": {"content": "Final"}},
+            {"action": "node_delete", "id": "missing"},
+            connect("duplicate-edge", "note"),
+        ))
+        assert no_op.status_code == 200
+        assert no_op.json()["version"] == 3
+        assert no_op.json()["board"] == after
+
+        oversized = await client.post(endpoint, json=_mutation(
+            "oversized", *(_create(f"large-{i}", "note", "\u5927" * 12000) for i in range(60)),
+        ))
+        assert oversized.status_code == 413
+
+    first, second, third = await snapshots.find({"project_id": str(group.id)}).sort("snapshot_version").to_list(None)
+
+    def effects(kind, action, old, new):
+        return {"kind": kind, "object_id": (old or new)["id"], "action": action, "before": old, "after": new}
+
+    assert first["committed_changes"] == [
+        effects(kind, "create", None, item)
+        for kind, key in (("node", "nodes"), ("edge", "edges"), ("material", "scrapbook"))
+        for item in sorted(before[key], key=lambda entity: entity["id"])
+    ]
+    assert (first["stage_id"], first["experiment_version_id"], first["actor_type"]) == (
+        "inquiry", "fixture-v1", "student",
+    )
+    before_nodes = {item["id"]: item for item in before["nodes"]}
+    after_nodes = {item["id"]: item for item in after["nodes"]}
+    before_edges = {item["id"]: item for item in before["edges"]}
+    assert after_nodes["claim.1"]["data"]["content"] == "Final"
+    assert after_nodes["new"]["data"]["content"] == "Final note"
+    assert second["committed_changes"] == [
+        effects("node", "update", before_nodes["claim.1"], after_nodes["claim.1"]),
+        effects("node", "create", None, after_nodes["new"]),
+        effects("node", "delete", before_nodes["proof:1"], None),
+        effects("edge", "update", before_edges["edge-update"], after["edges"][0]),
+        effects("edge", "delete", before_edges["proof:1"], None),
+        effects("material", "delete", before["scrapbook"][0], None),
+    ]
+    assert (second["stage_id"], second["experiment_version_id"], second["actor_type"]) == (
+        "review", "fixture-v2", "teacher",
+    )
+    assert second["created_by"] == actors["teacher"].id
+    assert third["committed_changes"] == []
+    assert any(
+        index["key"] == [("project_id", 1), ("created_at", 1)]
+        for index in (await snapshots.index_information()).values()
+    )

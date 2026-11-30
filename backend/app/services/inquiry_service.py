@@ -13,7 +13,7 @@ from beanie import PydanticObjectId
 from pymongo.errors import DuplicateKeyError
 
 from app.core.schemas.inquiry_board import BoardMutation
-from app.repositories.inquiry_snapshot import InquirySnapshot
+from app.repositories.inquiry_snapshot import CommittedBoardChange, InquirySnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -44,13 +44,14 @@ def _apply_board_changes(board: dict, mutation: BoardMutation, actor_id: str, ac
                 "data": {**command.data.model_dump(exclude_none=True), "authorId": actor_id},
             }
         elif action == "node_update" and item_id in nodes:
-            node = nodes[item_id]
+            node = nodes[item_id].copy()
             if command.type is not None:
                 node["type"] = command.type
             if command.position is not None:
                 node["position"] = command.position.model_dump()
             if command.data is not None:
-                node.setdefault("data", {}).update(command.data.model_dump(exclude_unset=True))
+                node["data"] = {**node.get("data", {}), **command.data.model_dump(exclude_unset=True)}
+            nodes[item_id] = node
         elif action == "node_delete":
             nodes.pop(item_id, None)
             edges = {key: edge for key, edge in edges.items() if item_id not in (edge.get("source"), edge.get("target"))}
@@ -67,7 +68,8 @@ def _apply_board_changes(board: dict, mutation: BoardMutation, actor_id: str, ac
                     "data": {"label": command.relation},
                 }
         elif action == "edge_update" and item_id in edges:
-            edges[item_id].setdefault("data", {})["label"] = command.relation
+            edge = edges[item_id]
+            edges[item_id] = {**edge, "data": {**edge.get("data", {}), "label": command.relation}}
         elif action == "edge_delete":
             edges.pop(item_id, None)
         elif action == "card_create" and item_id not in cards:
@@ -79,6 +81,23 @@ def _apply_board_changes(board: dict, mutation: BoardMutation, actor_id: str, ac
         elif action == "card_delete":
             cards.pop(item_id, None)
     return {"nodes": list(nodes.values()), "edges": list(edges.values()), "scrapbook": list(cards.values())}
+
+
+def _committed_board_changes(before: dict, after: dict) -> list[CommittedBoardChange]:
+    # Compare final states so intermediate commands and implicit edge removals are handled alike.
+    changes: list[CommittedBoardChange] = []
+    for kind, key in (("node", "nodes"), ("edge", "edges"), ("material", "scrapbook")):
+        previous = {item["id"]: item for item in before[key]}
+        current = {item["id"]: item for item in after[key]}
+        for object_id in sorted(previous.keys() | current.keys()):
+            old, new = previous.get(object_id), current.get(object_id)
+            if old != new:
+                changes.append({
+                    "kind": kind, "object_id": object_id,
+                    "action": "create" if old is None else "delete" if new is None else "update",
+                    "before": old, "after": new,
+                })
+    return changes
 
 
 class InquiryService:
@@ -107,7 +126,17 @@ class InquiryService:
         return payload
 
     @classmethod
-    async def change_board(cls, project_id: str, mutation: BoardMutation, actor_id: str, actor_name: str) -> InquirySnapshot:
+    async def change_board(
+        cls,
+        project_id: str,
+        mutation: BoardMutation,
+        actor_id: str,
+        actor_name: str,
+        *,
+        stage_id: str | None = None,
+        experiment_version_id: str | None = None,
+        actor_type: str | None = None,
+    ) -> InquirySnapshot:
         for attempt in range(8):
             latest = await cls.load_latest_snapshot_record(project_id)
             if await InquirySnapshot.find_one({"project_id": project_id, "mutation_id": mutation.mutation_id}):
@@ -116,13 +145,16 @@ class InquiryService:
                 if current is not None:
                     return current
             version = (latest.snapshot_version if latest else 0) + 1
-            board = _apply_board_changes(cls.read_board(latest), mutation, actor_id, actor_name)
+            previous = cls.read_board(latest)
+            board = _apply_board_changes(previous, mutation, actor_id, actor_name)
             raw = json.dumps(board, ensure_ascii=False, separators=(",", ":")).encode()
             if len(raw) > 2 * 1024 * 1024:
                 raise BoardTooLarge("Board exceeds 2 MiB")
             snapshot = InquirySnapshot(
                 id=_revision_id(project_id, version), project_id=project_id, data=zlib.compress(raw),
                 compressed=True, snapshot_version=version, mutation_id=mutation.mutation_id, created_by=actor_id,
+                committed_changes=_committed_board_changes(previous, board),
+                stage_id=stage_id, experiment_version_id=experiment_version_id, actor_type=actor_type,
             )
             try:
                 return await snapshot.insert()

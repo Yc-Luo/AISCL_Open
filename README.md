@@ -13,3 +13,16 @@
 - 小组资料中的 PDF 在站内渲染。Word、PPT、Excel 由后端转换为 PDF 预览，原文件保留且可下载。版式取决于服务器字体和 Office 的页面设置。
 - 未启用 MinerU 时，后端用 `pdftotext` 提取 PDF 的文字层，也可从 Office 的预览 PDF 提取可打印内容。扫描件需要 OCR；Excel 打印区域以外的单元格不在本地提取范围内。正文进入 AI 检索仍需要可用的向量模型和 Qdrant。
 - 非 Docker 环境需安装 LibreOffice、Poppler 命令行工具和相应的文档字体。前端构建使用 Node.js 22.13 或更高版本。
+
+## 教师研究导出：论证白板
+
+「成果与导出 → 研究数据」按小组生成 ZIP 内的独立目录。白板使用四张表：
+
+| 文件 | 用法 |
+| --- | --- |
+| `inquiry_checkpoints.csv` | 起点、终点的已保存版本及可读取状态。 |
+| `inquiry_objects.csv` | 对应版本的节点、连线和素材。连线的 `source_node_id`、`target_node_id` 对应节点的 `object_id`。 |
+| `inquiry_changes.csv` | 服务端确认的对象变更。查看 `before_state`、`after_state` 可追踪修订和已删除对象。 |
+| `inquiry_observations.csv` | 浏览器记录的操作或点击。它不能证明修改已写入，也不计入已确认事件。 |
+
+在同一 `case_id` 内，按 `event_id` 把已确认变更与 `event_sequence.csv` 对齐。按 `snapshot_version` 和 `change_index` 重放；同版本内的变更一起提交，不代表分开操作。旧快照仍可用作检查点，不会被推断成逐项动作。筛选学习阶段时不输出整板检查点；要重建完整白板，请选「全部阶段」。起点快照可早于起始日期，具体口径见导出包中的 `manifest.json`。

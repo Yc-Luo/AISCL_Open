@@ -32,6 +32,12 @@ from app.repositories.user import User
 from app.repositories.wiki_item import WikiItem
 from app.services.agents.multi_agent_stage_matrix import STAGE_ALIASES
 from app.services.research_config_service import ResearchConfigService
+from app.services.teacher_inquiry_export import (
+    TABLE_SCHEMAS as INQUIRY_TABLE_SCHEMAS,
+    board_object_id,
+    collect_inquiry_evidence,
+    confirmed_inquiry_event,
+)
 
 
 STAGES = {
@@ -71,6 +77,7 @@ GROUP_TABLES = {
         "event_sequence",
         "stage_summary",
         "document_update_operations",
+        *INQUIRY_TABLE_SCHEMAS,
     ),
 }
 SCHEMAS = {
@@ -84,12 +91,13 @@ SCHEMAS = {
     "submissions": "case_id object_id actor_id occurred_at title release_id status note linked_object_ids reference_only",
     "submission_files": "case_id object_id task_id actor_id occurred_at filename mime_type size artifact_type archive_path",
     "resources": "case_id object_id actor_id occurred_at filename mime_type size archive_path",
-    "event_sequence": "case_id sequence_index event_id event_source event_domain event_type actor_id actor_type occurred_at stage_id stage_label_zh experiment_version_id object_id search_id source_id result_rank result_count query_length",
+    "event_sequence": "case_id sequence_index event_id event_source event_domain event_type actor_id actor_type occurred_at stage_id stage_label_zh experiment_version_id object_id search_id source_id result_rank result_count query_length revision_id snapshot_version change_index",
     "document_update_operations": "case_id operation_id object_id actor_id occurred_at operation_type payload_size",
     "stage_summary": "case_id stage_id stage_label_zh events public_messages unique_student_actors",
     "group_counts": "case_id student_count " + " ".join(COUNTS.values()),
     "student_counts": "case_id actor_id display_name " + " ".join(COUNTS.values()),
     "file_errors": "case_id object_id filename reason",
+    **INQUIRY_TABLE_SCHEMAS,
 }
 
 # Only public research streams. Dialogue comes from ChatLog so it can be linked
@@ -103,13 +111,16 @@ EVENT_TYPES = {
     "inquiry_structure": (
         "node_add",
         "node_content_commit",
+        "node_position_commit",
         "node_type_update",
         "node_delete",
+        "node_remove",
         "edge_add",
         "edge_relation_toggle",
         "edge_delete",
         "evidence_source_bind",
         "evidence_source_open",
+        "card_to_node",
     ),
     "shared_record": (
         "shared_record_content_commit",
@@ -325,6 +336,7 @@ async def _knowledge(scope, case, actor, bounds, stage_id, shared_ids, include_c
             **_stage_fields(_stage(item.get("stage_id"))),
             **{field: item.get(field) for field in ("item_type", "title", "content")},
             **({field: item.get(field) for field in ("source_id", "source_url")} if item.get("source_type") == "web" else {}),
+            **({"_inquiry_node": item.get("source_id")} if item.get("source_type") == "inquiry" else {}),
         }
         for item in rows
     ]
@@ -507,7 +519,7 @@ async def _document_updates(tables, case, actor, bounds, shared_ids):
     _reference_documents(tables, case, {row["object_id"] for row in operations})
 
 
-async def _research(tables, project_id, case, actor, bounds, stage_id, shared_ids):
+async def _research(tables, project_id, case, actor, bounds, stage_id, shared_ids, board_objects):
     objects = {
         row["object_id"]
         for table in ("documents", "knowledge", "submissions")
@@ -574,11 +586,32 @@ async def _research(tables, project_id, case, actor, bounds, stage_id, shared_id
         },
         "event_time event_type event_domain actor_type user_id stage_id experiment_version_id "
         "payload.document_id payload.wiki_item_id payload.task_id payload.search_id payload.source_id "
-        "payload.result_rank payload.result_count payload.query_length",
+        "payload.result_rank payload.result_count payload.query_length "
+        "payload.node_id payload.edge_id payload.card_id payload.target_id",
     )
-    events = []
+    events = [confirmed_inquiry_event(change) for change in tables["inquiry_changes"]]
+
+    def known_board_object(kind, value):
+        object_id = board_object_id(kind, value)
+        return object_id if object_id in board_objects else None
+
     for item in rows:
         event_type = item["event_type"]
+        payload = item.get("payload") or {}
+        if item["event_domain"] == "inquiry_structure":
+            # Browser telemetry is not a persistence receipt, even when it names a real node or edge.
+            tables["inquiry_observations"].append({
+                "case_id": case, "observation_id": _id("research", item["_id"]),
+                "occurred_at": item["event_time"], "actor_id": actor(item.get("user_id")),
+                "actor_type": item["actor_type"], "experiment_version_id": item.get("experiment_version_id"),
+                "event_type": event_type, **_stage_fields(_stage(item.get("stage_id"))),
+                "object_id": known_board_object("node", payload.get("node_id"))
+                or known_board_object("edge", payload.get("edge_id"))
+                or known_board_object("material", payload.get("card_id")),
+                "source_node_id": known_board_object("node", payload.get("source_id")),
+                "target_node_id": known_board_object("node", payload.get("target_id")),
+            })
+            continue
         object_id = None
         for prefix, field, matches in (
             (
@@ -595,13 +628,12 @@ async def _research(tables, project_id, case, actor, bounds, stage_id, shared_id
             ),
         ):
             if matches:
-                candidate = (item.get("payload") or {}).get(field)
+                candidate = payload.get(field)
                 if isinstance(candidate, str) and _id(prefix, candidate) in objects:
                     object_id = _id(prefix, candidate)
                 break
         search_fields = {}
         if item["event_domain"] == "rag" and event_type in LEARNER_WEB_EVENTS:
-            payload = item.get("payload") or {}
             search = str(item["_id"]) if event_type == "learner_web_search" else payload.get("search_id")
             search_fields = {
                 "search_id": _id("research", search) if search else None,
@@ -649,7 +681,10 @@ async def _research(tables, project_id, case, actor, bounds, stage_id, shared_id
         },
     )
     events.sort(
-        key=lambda row: (utc_isoformat(row["occurred_at"]) or "", row["event_id"])
+        key=lambda row: (
+            utc_isoformat(row["occurred_at"]) or "",
+            row.get("snapshot_version") or 0, row.get("change_index") or 0, row["event_id"],
+        )
     )
     for index, event in enumerate(events, 1):
         event["sequence_index"] = index
@@ -843,8 +878,16 @@ async def collect_teacher_export(
                 prefix,
             )
         if profile == "research":
+            board_objects = await collect_inquiry_evidence(
+                tables, project_id, case, actor, bounds, _staged("stage_id", selected_stage),
+                lambda value: _stage_fields(_stage(value)),
+            )
+            for row in tables["knowledge"]:
+                node_ref = board_object_id("node", row.pop("_inquiry_node", None))
+                if node_ref in board_objects:
+                    row["source_id"] = node_ref
             await _research(
-                tables, project_id, case, actor, bounds, selected_stage, shared_ids
+                tables, project_id, case, actor, bounds, selected_stage, shared_ids, board_objects
             )
             if not selected_stage:
                 await _document_updates(tables, case, actor, bounds, shared_ids)
@@ -865,7 +908,7 @@ async def collect_teacher_export(
 def _csv_cell(value):
     if isinstance(value, datetime):
         return utc_isoformat(value)
-    if isinstance(value, list):
+    if isinstance(value, (list, dict)):
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, str):
         if value.startswith("'") or re.match(
@@ -891,7 +934,7 @@ def _ordered(rows):
         timestamp = row.get("occurred_at")
         return (
             ensure_aware_utc(timestamp).isoformat() if timestamp else "",
-            row.get("operation_id") or row.get("object_id", row.get("actor_id", "")),
+            row.get("operation_id") or row.get("observation_id") or row.get("object_id") or row.get("actor_id") or "",
         )
 
     return sorted(rows, key=key)
@@ -950,7 +993,7 @@ def write_teacher_export(
         _write_csv(archive, "groups.csv", "groups", data["groups"])
         for case, tables in data["tables"].items():
             for table, rows in tables.items():
-                if table not in {"event_sequence", "stage_summary"}:
+                if table not in {"event_sequence", "stage_summary", "inquiry_checkpoints", "inquiry_objects", "inquiry_changes"}:
                     rows = _ordered(rows)
                 if table in {"resources", "submission_files"}:
                     rows = (
@@ -966,7 +1009,7 @@ def write_teacher_export(
             _write_csv(archive, "course/resources.csv", "resources", rows)
             _write_csv(archive, "file_errors.csv", "file_errors", errors)
         manifest = {
-            "schema_version": 1,
+            "schema_version": 2 if profile == "research" else 1,
             "profile": profile,
             "course_id": data["course_id"],
             "course_name": course.name,
@@ -996,13 +1039,33 @@ def write_teacher_export(
             "csv_policy": "UTF-8 BOM. Text beginning with an apostrophe or a spreadsheet formula prefix "
             "(including after leading whitespace) has one apostrophe prepended. "
             "To reverse after parsing CSV, remove exactly one initial apostrophe from text cells that have one. "
-            "Stable IDs are not changed. List cells contain JSON arrays.",
+            "Stable IDs are not changed. Structured cells contain JSON arrays or objects.",
             "coverage": "Public group records only. No chat attachments or private AI/support records. "
             "Research includes allowlisted group events and public text/AI chat; blank stage means unassigned. "
             "Document versions are saved checkpoints, not realtime operations. Actor IDs are pseudonyms, "
             "not anonymization of public contributions. Counts cover exported records, not all platform activity.",
         }
         if profile == "research":
+            manifest["inquiry_board"] = {
+                "confirmed_changes": "Join inquiry_changes.event_id to event_sequence.event_id within case_id. "
+                "Read snapshot_version and change_index in that order; entries of one revision are atomic, "
+                "not a sequence of separately timed actions. Deletes retain before_state; no-ops are not actions.",
+                "objects": "inquiry_objects contains nodes, edges and materials at each revision_id listed "
+                "in inquiry_checkpoints. Match object_id on inquiry_changes and source_node_id/target_node_id on edges. "
+                "A deleted object may exist only in before_state. knowledge.source_id references a known inquiry node "
+                "when a knowledge item was made from one.",
+                "checkpoint_window": "Closing is the last persisted board before the inclusive date filter's end. "
+                "Opening precedes the first included audited revision (or precedes the start date if none is included). "
+                "Opening may be outside the selected dates or later than the start when older snapshots lack an audit. "
+                "Missing opening means no earlier checkpoint was found. Unreadable checkpoints are marked. "
+                "Whole-board checkpoints are omitted with a stage filter.",
+                "observations": "inquiry_observations holds client-reported activity, including older mutation telemetry. "
+                "It is not proof of a committed change or source reading and is excluded from event_sequence. "
+                "Legacy checkpoints without a commit audit are not converted into inferred actions.",
+                "visibility": "Only the selected case's public board is projected. Internal or private source links, "
+                "URL queries and fragments, direct author names, and images not owned by the group are omitted. "
+                "Image references do not include image bytes. Blank stage means no recorded stage.",
+            }
             manifest["learner_web_search"] = (
                 "Within a case, learner_web_result_open and learner_web_result_save reference "
                 "learner_web_search via search_id (the search event_id). source_id joins saved webpages "
