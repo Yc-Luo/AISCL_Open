@@ -115,7 +115,10 @@ export class SyncServiceYjsProvider extends Observable {
             version: 0,
             type: 'update',
             data: {
-                update: base64Update
+                update: base64Update,
+                ...(this.module === 'document' && {
+                    stateVectorClocks: [...Y.decodeStateVector(Y.encodeStateVector(this.doc))],
+                }),
             }
         };
 
@@ -164,7 +167,7 @@ export class SyncServiceYjsProvider extends Observable {
     private handleRemoteOperation(operation: Operation) {
         // CRITICAL: Skip remote operations until initial sync is complete
         // This prevents early updates from corrupting the state
-        if (!this.synced) {
+        if (!this.synced && this.module !== 'document') {
             console.log(`[SyncServiceYjsProvider] Skipping remote op (not synced yet): ${operation.id}`);
             return;
         }
@@ -230,7 +233,10 @@ export class SyncServiceYjsProvider extends Observable {
             version: 0,
             type: step === 1 ? 'sync-step-1' : 'sync-step-2',
             data: {
-                update: fromUint8Array(stateData)
+                update: fromUint8Array(stateData),
+                ...(step === 2 && this.module === 'document' && {
+                    stateVectorClocks: [...Y.decodeStateVector(Y.encodeStateVector(this.doc))],
+                }),
             }
         };
 

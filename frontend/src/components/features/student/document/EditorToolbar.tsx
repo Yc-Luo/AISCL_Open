@@ -37,6 +37,7 @@ interface EditorToolbarProps {
     onInsertImageClick?: () => void
     onSaveToScrapbook?: () => void
     onSave?: () => void
+    saveDisabled?: boolean
     onHistoryClick?: () => void
     isImageUploading?: boolean
 }
@@ -48,6 +49,7 @@ export default function EditorToolbar({
     onInsertImageClick,
     onSaveToScrapbook,
     onSave,
+    saveDisabled,
     onHistoryClick,
     isImageUploading,
 }: EditorToolbarProps) {
@@ -97,6 +99,7 @@ export default function EditorToolbar({
                             <ToolbarButton
                                 onClick={onSave}
                                 title="保存当前文档"
+                                disabled={saveDisabled}
                             >
                                 <Save className="w-4 h-4 text-indigo-600" />
                             </ToolbarButton>

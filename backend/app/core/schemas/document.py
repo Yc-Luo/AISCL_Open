@@ -78,6 +78,11 @@ class DocumentDetailResponse(BaseModel):
         from_attributes = True
 
 
+class DocumentUpdateResponse(DocumentResponse):
+    # Returned only when the browser must merge a newer snapshot and refresh its HTML.
+    merged_content_state: str | None = None
+
+
 class DocumentListResponse(BaseModel):
     """Response schema for document list."""
 

@@ -470,8 +470,13 @@ class RAGService:
                 item_types=wiki_item_types,
                 limit=limit,
             )
+        # Collaborative documents are retrieved from MongoDB, where current
+        # project and scope can be checked. Do not trust document vector payloads.
         matches = sorted(
-            [*matches, *course_matches],
+            (
+                match for match in [*matches, *course_matches]
+                if (match.get("payload") or {}).get("source_type") != "document"
+            ),
             key=lambda item: item.get("score", 0),
             reverse=True,
         )[:limit]
@@ -535,13 +540,14 @@ class RAGService:
 
     @staticmethod
     async def _sliding_window_retrieve(project_id: str, query: str, limit: int) -> List[dict]:
-        """Retrieve recent document content."""
+        """Retrieve recent shared documents, including records predating scope."""
         if limit <= 0:
             return []
         results = []
-        docs = await Document.find(
-            Document.project_id == project_id
-        ).sort("-updated_at").limit(limit).to_list()
+        docs = await Document.find({
+            "project_id": project_id,
+            "$or": [{"scope": "shared"}, {"scope": {"$exists": False}}],
+        }).sort("-updated_at").limit(limit).to_list()
 
         for doc in docs:
             if doc.preview_text and query.lower() in doc.preview_text.lower():

@@ -1,7 +1,7 @@
 """Collaboration API routes."""
 
 import base64
-from datetime import datetime
+import binascii
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from typing import Dict, Any
 
@@ -12,6 +12,7 @@ from app.repositories.project import Project
 from app.repositories.user import User
 from app.repositories.collaboration_snapshot import CollaborationSnapshot
 from app.core.schemas.analytics import SuccessResponse
+from app.services.collaboration_service import DocumentSaveConflict, InvalidDocumentUpdate, collaboration_service
 
 router = APIRouter(prefix="/collaboration", tags=["collaboration"])
 
@@ -90,16 +91,17 @@ async def save_snapshot(
     effective_type = snapshot_data.get("type") or type
     project = await get_accessible_snapshot_project(project_id, effective_type, current_user)
     if effective_type == "document":
-        document = await Document.get(project_id)
-        if not document:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
         try:
-            document.content_state = base64.b64decode(snapshot_data.get("data") or "")
-        except Exception:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid document snapshot")
-        document.last_modified_by = str(current_user.id)
-        document.updated_at = datetime.utcnow()
-        await document.save()
+            state = base64.b64decode(snapshot_data["data"], validate=True)
+            document, _ = await collaboration_service.persist_document(
+                project_id, state, fields={"last_modified_by": str(current_user.id)},
+            )
+        except (binascii.Error, KeyError, TypeError, InvalidDocumentUpdate):
+            raise HTTPException(status_code=400, detail="Invalid document snapshot") from None
+        except DocumentSaveConflict:
+            raise HTTPException(status_code=409, detail="Document changed while saving; please retry") from None
+        if document is None:
+            raise HTTPException(status_code=404, detail="Document not found")
         return SuccessResponse(message="Snapshot saved successfully")
 
     if effective_type != "document" and not await can_edit_project_content(current_user, project):

@@ -1,9 +1,12 @@
 """Document management API routes."""
 
 import base64
+import binascii
+from datetime import datetime
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pymongo import ReturnDocument
 
 from app.api.v1.auth import get_current_user
 from app.core.permissions import can_edit_project_content, can_manage_project_scope, check_project_member_permission
@@ -17,9 +20,11 @@ from app.core.schemas.document import (
     DocumentReorderRequest,
     DocumentResponse,
     DocumentUpdateRequest,
+    DocumentUpdateResponse,
     DocumentVersionListResponse,
     DocumentVersionResponse,
 )
+from app.services.collaboration_service import DocumentSaveConflict, InvalidDocumentUpdate, collaboration_service
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -311,12 +316,12 @@ async def get_document(
     )
 
 
-@router.put("/{doc_id}", response_model=DocumentResponse)
+@router.put("/{doc_id}", response_model=DocumentUpdateResponse)
 async def update_document(
     doc_id: str,
     document_data: DocumentUpdateRequest,
     current_user: User = Depends(get_current_user),
-) -> DocumentResponse:
+) -> DocumentUpdateResponse:
     """Update document metadata (title) and content."""
     document = await Document.get(doc_id)
     if not document:
@@ -340,24 +345,13 @@ async def update_document(
             detail="You don't have permission to update this document",
         )
 
-    # Update document
-    from datetime import datetime
-
+    fields = {"last_modified_by": str(current_user.id), "updated_at": datetime.utcnow()}
     if document_data.title:
-        document.title = document_data.title
-    if document_data.content is not None:
-        document.content = document_data.content
-        # Update preview text from content (stripped tags usually, but simple slice for now)
-        # In real app, strip HTML tags
-        document.preview_text = document_data.content[:200] if document_data.content else None
-    if document_data.content_state:
-        try:
-            document.content_state = base64.b64decode(document_data.content_state)
-        except Exception:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid document content state",
-            )
+        fields["title"] = document_data.title
+    html_fields = None if document_data.content is None else {
+        "content": document_data.content,
+        "preview_text": document_data.content[:200] or None,
+    }
     if document_data.scope:
         if document_data.scope == "personal" and document_scope(document) == "shared":
             raise HTTPException(
@@ -370,16 +364,31 @@ async def update_document(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Only the document owner can share a personal document",
                 )
-            document.scope = "shared"
-        
-    document.last_modified_by = str(current_user.id)
-    if not getattr(document, "owner_id", None):
-        document.owner_id = str(current_user.id)
-    document.updated_at = datetime.utcnow()
+            fields["scope"] = "shared"
 
-    await document.save()
-    if document_data.content_state:
-        await create_document_version(document, str(current_user.id))
+    if not getattr(document, "owner_id", None):
+        fields["owner_id"] = document_owner_id(document) or str(current_user.id)
+    needs_refresh = False
+    if document_data.content_state is not None:
+        try:
+            state = base64.b64decode(document_data.content_state, validate=True)
+            document, needs_refresh = await collaboration_service.persist_document(
+                doc_id, state, fields=fields, html_fields=html_fields,
+            )
+        except (binascii.Error, InvalidDocumentUpdate):
+            raise HTTPException(status_code=400, detail="Invalid document content state") from None
+        except DocumentSaveConflict:
+            raise HTTPException(status_code=409, detail="Document changed while saving; please retry") from None
+        if document is not None and not needs_refresh:
+            await create_document_version(document, str(current_user.id))
+    else:
+        stored = await Document.get_motor_collection().find_one_and_update(
+            {"_id": document.id}, {"$set": {**fields, **(html_fields or {})}},
+            return_document=ReturnDocument.AFTER,
+        )
+        document = Document.model_validate(stored) if stored is not None else None
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found")
 
     # Log activity
     from app.services.activity_service import activity_service
@@ -391,7 +400,10 @@ async def update_document(
         target_id=str(document.id)
     )
 
-    return to_document_response(document)
+    return DocumentUpdateResponse(
+        **to_document_response(document).model_dump(),
+        merged_content_state=base64.b64encode(document.content_state).decode("ascii") if needs_refresh else None,
+    )
 
 
 @router.delete("/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)

@@ -3,12 +3,11 @@
 import logging
 from typing import Dict, Any, Optional
 import base64
-import asyncio
 from datetime import datetime
+from hashlib import sha256
 
+from bson import ObjectId
 from app.core.db.mongodb import mongodb
-from app.repositories.document import Document
-from app.repositories.collaboration_snapshot import CollaborationSnapshot
 from app.services.collaboration_service import collaboration_service
 
 logger = logging.getLogger(__name__)
@@ -35,10 +34,7 @@ async def sync_yjs_state(sio, sid, room_id: str, module: str):
             await sio.emit('sync_ready', {'room_id': room_id, 'module': module}, room=sid)
             return
         elif module == "document":
-            doc_id = room_id.replace("doc:", "")
-            from app.repositories.document import Document
-            doc = await Document.get(doc_id)
-            state_data = doc.content_state if doc else None
+            state_data = await collaboration_service.load_latest_snapshot(room_id.removeprefix("doc:"), "document")
         
         if state_data:
             # Base64 encode for transmission
@@ -56,7 +52,6 @@ async def sync_yjs_state(sio, sid, room_id: str, module: str):
             
     except Exception as e:
         logger.error(f"[Sync Error] Failed to sync state for {room_id}: {e}")
-        await sio.emit('sync_ready', {'room_id': room_id, 'module': module}, room=sid)
 
 async def handle_collaboration_op(sio, sid, data: Dict[str, Any], user_id: str, module: str = "whiteboard"):
     """
@@ -97,26 +92,43 @@ async def handle_collaboration_op(sio, sid, data: Dict[str, Any], user_id: str, 
     data["roomId"] = room_id
 
     if module == "document" and data.get("type") in {"update", "sync-step-2"}:
-        update_blob = (data.get("data") or {}).get("update")
-        if update_blob:
-            try:
-                doc_id = room_id.replace("doc:", "")
-                update = base64.b64decode(update_blob)
-                db = mongodb.get_database()
-                await db["document_update_stream"].insert_one({
-                    "timestamp": datetime.utcnow(),
-                    "document_id": doc_id,
-                    "room_id": room_id,
-                    "user_id": user_id,
-                    "operation_id": data.get("id"),
-                    "operation_type": data.get("type"),
-                    "client_id": data.get("clientId"),
-                    "payload_size": len(update_blob),
-                    "update": update_blob,
-                })
-                asyncio.create_task(collaboration_service.merge_yjs_update(doc_id, update, "document"))
-            except Exception:
-                logger.warning("Failed to queue document state persistence for room %s", room_id, exc_info=True)
+        payload = data.get("data") or {}
+        update_blob = payload.get("update")
+        if not isinstance(update_blob, str) or not update_blob:
+            raise ValueError("Missing Yjs document update")
+        required_clocks = payload.get("stateVectorClocks")
+        if required_clocks is not None and (
+            not isinstance(required_clocks, list)
+            or any(
+                not isinstance(pair, list) or len(pair) != 2
+                or any(type(value) is not int or value < 0 for value in pair)
+                for pair in required_clocks
+            )
+        ):
+            raise ValueError("Invalid Yjs state vector")
+        doc_id = room_id.removeprefix("doc:")
+        update = base64.b64decode(update_blob, validate=True)
+        saved, _ = await collaboration_service.persist_document(doc_id, update, required_clocks=required_clocks)
+        if saved is None:
+            raise LookupError("Document no longer exists")
+        op_id = data.get("id")
+        event_id = (
+            ObjectId(sha256(f"{doc_id}\0{user_id}\0{op_id}".encode()).digest()[:12])
+            if op_id else ObjectId()
+        )
+        await mongodb.get_database()["document_update_stream"].update_one(
+            {"_id": event_id}, {"$setOnInsert": {
+                "timestamp": datetime.utcnow(),
+                "document_id": doc_id,
+                "room_id": room_id,
+                "user_id": user_id,
+                "operation_id": op_id,
+                "operation_type": data.get("type"),
+                "client_id": data.get("clientId"),
+                "payload_size": len(update_blob),
+                "update": update_blob,
+            }}, upsert=True,
+        )
     
     # Broadcast as a unified operation to support SyncService on the frontend
     await sio.emit("operation", data, room=room_id, skip_sid=sid)

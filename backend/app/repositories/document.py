@@ -14,6 +14,7 @@ class Document(BeanieDocument):
     title: str = Field(..., min_length=1, max_length=200)
     content: Optional[str] = Field(None)  # HTML content
     content_state: bytes = Field(default=b"")  # Y.js ProseMirror state (binary)
+    content_state_revision: Optional[str] = None
     preview_text: Optional[str] = Field(None, max_length=200)  # First 50 chars for preview
     scope: str = Field(default="shared", pattern="^(shared|personal)$", index=True)
     owner_id: Optional[str] = Field(default=None, index=True)

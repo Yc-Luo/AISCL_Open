@@ -378,7 +378,13 @@ class GroupMemoryService:
                 task_document = await Document.get(project.initial_task_document_id)
             except Exception:
                 task_document = None
-            if task_document and str(task_document.id) not in seen_document_ids:
+            if (
+                task_document
+                and task_document.project_id == project_id_str
+                and task_document.scope != "personal"
+                and not task_document.is_archived
+                and str(task_document.id) not in seen_document_ids
+            ):
                 initial_task_title = task_document.title or ""
                 initial_task_content = task_document.content or task_document.preview_text or ""
 

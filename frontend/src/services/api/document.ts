@@ -7,6 +7,7 @@ export interface Document {
   project_id: string
   title: string
   content?: string
+  content_state?: string
   scope?: 'shared' | 'personal'
   owner_id?: string
   source_type?: string
@@ -24,6 +25,10 @@ export interface DocumentVersion {
   content: string
   created_at: string
   created_by: string
+}
+
+export interface DocumentUpdateResult extends Document {
+  merged_content_state?: string | null
 }
 
 export interface DocumentListResponse {
@@ -131,7 +136,7 @@ export const documentService = {
     content?: string,
     scope?: 'shared' | 'personal',
     contentState?: Uint8Array
-  ): Promise<Document> {
+  ): Promise<DocumentUpdateResult> {
     const response = await api.put(`${API_ENDPOINTS.DOCUMENTS.BASE}/${documentId}`, {
       title,
       content,

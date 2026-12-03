@@ -15,6 +15,7 @@ import { TableHeader } from '@tiptap/extension-table-header'
 import { TableRow } from '@tiptap/extension-table-row'
 import { Collaboration } from '@tiptap/extension-collaboration'
 import { useAuthStore } from '../../../../stores/authStore'
+import { selectIsConnected, useSyncStore } from '../../../../stores/syncStore'
 import { documentService, Document } from '../../../../services/api/document'
 import { storageService } from '../../../../services/api/storage'
 import { wikiService } from '../../../../services/api/wiki'
@@ -25,6 +26,7 @@ import RemoteCursors from './RemoteCursors'
 import AnnotationInput from './AnnotationInput'
 import AnnotationPopup from './AnnotationPopup'
 import { useDocumentSync } from '../../../../hooks/document/useDocumentSync'
+import { toUint8Array } from '../../../../utils/encoding'
 import { useContextStore } from '../../../../stores/contextStore'
 import { useScrapbookActions } from '../../../../modules/inquiry/hooks/useScrapbookActions'
 import { Toast } from '../../../ui/Toast'
@@ -72,13 +74,6 @@ function normalizeInitialDocumentContent(content: string) {
     .join('')
 }
 
-function isTimestampOlder(candidate?: string | null, baseline?: string | null) {
-  if (!candidate || !baseline) return false
-  const candidateTime = new Date(candidate).getTime()
-  const baselineTime = new Date(baseline).getTime()
-  return Number.isFinite(candidateTime) && Number.isFinite(baselineTime) && candidateTime < baselineTime
-}
-
 function moveDocumentInList(items: Document[], draggedId: string, targetId: string) {
   const fromIndex = items.findIndex((item) => item.id === draggedId)
   const toIndex = items.findIndex((item) => item.id === targetId)
@@ -103,8 +98,11 @@ export default function DocumentEditor({
   onDocumentListVisibilityChange,
 }: DocumentEditorProps) {
   const { user } = useAuthStore()
+  const socketConnected = useSyncStore(selectIsConnected)
   const currentStage = useContextStore((state) => state.currentStage)
   const [document, setDocument] = useState<Document | null>(null)
+  const [initialDocumentState, setInitialDocumentState] = useState<string | null>(null)
+  const [isSavingDocument, setIsSavingDocument] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
@@ -268,18 +266,24 @@ export default function DocumentEditor({
 
   // Load document metadata
   useEffect(() => {
+    let active = true
     const loadDocument = async () => {
       if (documentId) {
         setIsLoading(true)
         setLoadError(null)
         try {
           const doc = await documentService.getDocument(documentId)
+          if (!active) return
           setDocument(doc)
+          setInitialDocumentState(doc.content_state ?? '')
         } catch (error) {
+          if (!active) return
           console.error('Failed to load document:', error)
           setDocument(null)
+          setInitialDocumentState(null)
           setLoadError('文档内容加载失败，请检查网络后重试。')
-        } finally {
+        }
+        if (active) {
           setIsLoading(false)
           trackingService.track({
             module: 'document',
@@ -302,22 +306,22 @@ export default function DocumentEditor({
         }
       } else {
         setDocument(null)
+        setInitialDocumentState(null)
         setLoadError(null)
         setIsLoading(false)
       }
     }
 
     loadDocument()
+    return () => { active = false }
   }, [documentId, projectId, reloadToken])
 
-  const { provider, ydoc, isSynced, syncError, snapshotUpdatedAt } = useDocumentSync({
-    documentId: documentId || document?.id || '',
-    documentUpdatedAt: document?.updated_at,
-    disableLocalFallback: true,
-    enabled: Boolean(documentId && document),
-  })
+  const { provider, ydoc, isSynced, syncError } = useDocumentSync(
+    documentId || '',
+    documentId && document?.id === documentId ? initialDocumentState : null,
+  )
 
-  const isConnected = !!provider
+  const isConnected = !!provider && socketConnected
 
   const extensions = useMemo(() => {
     return [
@@ -462,21 +466,13 @@ export default function DocumentEditor({
   }, [editor])
 
   useEffect(() => {
-    if (!editor || !documentId || !document?.content || !isSynced) return
-
-    const isProjectDescriptionDocument = document.id === initialTaskDocumentId
-    const snapshotOlderThanDocument = isTimestampOlder(snapshotUpdatedAt, document.updated_at)
-    const seedKey = isProjectDescriptionDocument
-      ? `${documentId}:${document.updated_at || ''}`
-      : `${documentId}:${snapshotOlderThanDocument ? document.updated_at || 'document-html' : 'initial'}`
-    if (seededInitialContentDocumentRef.current === seedKey) return
-    if (!isProjectDescriptionDocument && !editor.isEmpty && !snapshotOlderThanDocument) return
+    if (!editor || !documentId || !document?.content || !isSynced || initialDocumentState !== '') return
+    if (seededInitialContentDocumentRef.current === documentId || !editor.isEmpty) return
 
     const initialContent = normalizeInitialDocumentContent(document.content)
     if (!initialContent) return
 
-    seededInitialContentDocumentRef.current = seedKey
-    if (isProjectDescriptionDocument && editor.getHTML() === initialContent) return
+    seededInitialContentDocumentRef.current = documentId
 
     editor.chain().setMeta('addToHistory', false).setContent(initialContent, { emitUpdate: true }).run()
     setContextDocumentContent(editor.getText())
@@ -491,16 +487,17 @@ export default function DocumentEditor({
     }
   }, [
     document?.content,
-    document?.id,
-    document?.updated_at,
     documentId,
     editor,
-    initialTaskDocumentId,
+    initialDocumentState,
     isSynced,
     setContextDocumentContent,
-    snapshotUpdatedAt,
     ydoc,
   ])
+
+  useEffect(() => {
+    editor?.setEditable(isSynced, false)
+  }, [editor, isSynced])
 
   useEffect(() => {
     if (!editor) return
@@ -593,23 +590,29 @@ export default function DocumentEditor({
   }, [currentStage, document, editor, experimentVersionId, projectId])
 
   const handleSave = useCallback(async () => {
-    if (!documentId || !editor) return
+    if (!documentId || !editor || !provider || isSavingDocument) return
+    setIsSavingDocument(true)
     try {
-      const html = editor.getHTML()
-      const text = editor.getText().trim()
-      const previousContent = (document?.content || '').trim()
-      const isEmptyHtml = !text && (!html || html === '<p></p>')
+      let savedDocument
+      let savedText = ''
+      for (let attempt = 0; attempt < 2; attempt++) {
+        savedText = editor.getText()
+        savedDocument = await documentService.updateDocument(
+          documentId, undefined, editor.getHTML(), undefined, Y.encodeStateAsUpdate(ydoc),
+        )
+        if (editor.isDestroyed) return
+        if (!savedDocument.merged_content_state) break
+        Y.applyUpdate(ydoc, toUint8Array(savedDocument.merged_content_state), provider)
+      }
 
-      if (isEmptyHtml && previousContent && previousContent !== '<p></p>') {
-        setToastMessage('当前编辑器内容为空，已阻止覆盖已有文档。请刷新后确认内容再保存。')
+      if (!savedDocument || savedDocument.merged_content_state) {
+        setToastMessage('已合并同伴的编辑。请核对当前内容后再保存。')
         setShowToast(true)
         return
       }
-
-      const contentState = Y.encodeStateAsUpdate(ydoc)
-      const savedDocument = await documentService.updateDocument(documentId, undefined, html, undefined, contentState)
-      setDocument((current) => current ? { ...current, ...savedDocument, content: html } : savedDocument)
-      setDocuments((current) => current.map((item) => item.id === documentId ? { ...item, ...savedDocument, content: html } : item))
+      const { content, updated_at } = savedDocument
+      setDocument((current) => current?.id === documentId ? { ...current, content, updated_at } : current)
+      setDocuments((current) => current.map((item) => item.id === documentId ? { ...item, content, updated_at } : item))
 
       if (projectId) {
         trackingService.trackResearchEvent({
@@ -621,20 +624,22 @@ export default function DocumentEditor({
           stage_id: currentStage || undefined,
           payload: {
             document_id: documentId,
-            content_length: editor.getText().length,
+            content_length: savedText.length,
           }
         })
       }
 
-      lastCommittedTextRef.current = editor.getText()
+      lastCommittedTextRef.current = savedText
       setToastMessage('文档已保存')
       setShowToast(true)
     } catch (error) {
       console.error('Failed to save document:', error)
       setToastMessage('保存失败')
       setShowToast(true)
+    } finally {
+      setIsSavingDocument(false)
     }
-  }, [currentStage, document?.content, documentId, editor, experimentVersionId, projectId, ydoc])
+  }, [currentStage, documentId, editor, experimentVersionId, isSavingDocument, projectId, provider, ydoc])
 
   const handleCreateNewDocument = async (scope: 'shared' | 'personal' = 'shared') => {
     if (!projectId || !onDocumentChange) return
@@ -1163,6 +1168,7 @@ export default function DocumentEditor({
             onInsertImageClick={handleOpenImagePicker}
             onSaveToScrapbook={handleSaveToScrapbook}
             onSave={handleSave}
+            saveDisabled={isSavingDocument || !isSynced}
             onHistoryClick={() => setDocumentListOpen(!showDocumentList)}
             isImageUploading={isImageUploading}
           />

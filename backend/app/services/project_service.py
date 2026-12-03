@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from typing import Any, Dict, Optional
+from uuid import uuid4
 
 from beanie import PydanticObjectId
 from pymongo import ReturnDocument
@@ -341,6 +342,7 @@ class ProjectService:
                 changed = True
             if existing_document.content_state:
                 existing_document.content_state = b""
+                existing_document.content_state_revision = uuid4().hex
                 changed = True
 
             if changed:
