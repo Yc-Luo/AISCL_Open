@@ -1,7 +1,7 @@
 """Export job model for long-running research package generation."""
 
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from beanie import Document
 from pydantic import Field
@@ -19,6 +19,7 @@ class ExportJob(Document):
     course_id: str = Field(..., index=True)
     course_name: Optional[str] = None
     requested_by: str = Field(..., index=True)
+    requester_role: Literal["teacher", "admin"] = "teacher"
     include_files: bool = False
     include_raw_heartbeat: bool = False
     export_profile: Optional[str] = None

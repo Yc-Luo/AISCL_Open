@@ -16,17 +16,19 @@ from motor.motor_asyncio import AsyncIOMotorClient
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_archive", [False, True])
-async def test_teacher_archive_worker_completes_or_cleans_partial_file(monkeypatch, tmp_path, fail_archive):
+@pytest.mark.parametrize("role", ["teacher", "admin"])
+async def test_archive_worker_completes_or_cleans_partial_file(monkeypatch, tmp_path, fail_archive, role):
     from app.services import teacher_course_export_archive as archive
     from app.services import teacher_course_exports as exports
 
     monkeypatch.setattr(exports, "EXPORT_DIR", tmp_path)
     course = SimpleNamespace(id="class-id", teacher_id="teacher-id", name="教学测试班")
-    teacher = SimpleNamespace(role="teacher", is_active=True, is_banned=False)
+    actor_id = "teacher-id" if role == "teacher" else "admin-id"
+    actor = SimpleNamespace(id=actor_id, role=role, is_active=True, is_banned=False)
     monkeypatch.setattr(exports.Course, "get", AsyncMock(return_value=course))
-    monkeypatch.setattr(exports.User, "get", AsyncMock(return_value=teacher))
+    monkeypatch.setattr(exports.User, "get", AsyncMock(return_value=actor))
     job = SimpleNamespace(
-        id="job-id", course_id=course.id, requested_by=course.teacher_id,
+        id="job-id", course_id=course.id, requested_by=actor_id, requester_role=role,
         project_ids=["group-id"], export_profile="artifacts", from_date=None,
         through_date=None, stage_id=None, include_files=True, status="queued", progress=0,
     )
@@ -84,7 +86,10 @@ async def test_teacher_exports_check_course_scope_again_at_download(monkeypatch,
     try:
         await init_beanie(database=db, document_models=[Course, ExportJob, Project, User])
         actors = {}
-        for username, role in [("owner", "teacher"), ("peer", "teacher"), ("student", "student"), ("admin", "admin")]:
+        for username, role in [
+            ("owner", "teacher"), ("peer", "teacher"), ("student", "student"),
+            ("admin", "admin"), ("other-admin", "admin"),
+        ]:
             actors[username] = await User(
                 username=username, role=role, email=f"{username}@example.test", password_hash="unused",
             ).insert()
@@ -120,7 +125,7 @@ async def test_teacher_exports_check_course_scope_again_at_download(monkeypatch,
                 {"id": str(active.id), "name": active.name, "is_archived": False},
                 {"id": str(archived.id), "name": archived.name, "is_archived": True},
             ]}
-            for actor in ("peer", "student", "admin"):
+            for actor in ("peer", "student"):
                 headers = {"X-Actor": actor}
                 assert (await api.get(job_path, headers=headers)).status_code == 403
                 assert (await api.post(job_path, json={"profile": "research"}, headers=headers)).status_code == 403
@@ -149,8 +154,49 @@ async def test_teacher_exports_check_course_scope_again_at_download(monkeypatch,
             assert (await api.get(f"/api/v1/courses/{second_own.id}/export-jobs/{submitted['id']}")).status_code == 404
             assert (await api.post(job_path, json={"profile": "artifacts"})).status_code == 409
             assert (await api.post(ticket_url)).status_code == 409
-            assert (await api.get(f"/api/v1/admin/data/export-jobs/{submitted['id']}",
-                                  headers={"X-Actor": "admin"})).status_code == 404
+            admin_headers = {"X-Actor": "admin"}
+            assert (await api.get(job_url, headers=admin_headers)).status_code == 404
+            assert (await api.post(ticket_url, headers=admin_headers)).status_code == 404
+            assert (await api.get(job_path, headers=admin_headers)).json() == {"jobs": []}
+            assert (await api.post(job_path, json={"profile": "participation"}, headers=admin_headers)).status_code == 403
+            assert (await api.post(job_path, json={"profile": "research", "include_raw_heartbeat": True},
+                                   headers=admin_headers)).status_code == 422
+            assert (await api.post(job_path, json={"profile": "research", "project_ids": [str(foreign.id)]},
+                                   headers=admin_headers)).status_code == 422
+
+            old_job = await ExportJob(
+                job_type="course_research_package", status="completed",
+                course_id=str(own.id), requested_by=str(actors["admin"].id),
+            ).insert()
+            legacy = "/api/v1/admin/data"
+            for method, path in [
+                ("GET", f"/courses/{own.id}/research-package"),
+                ("POST", f"/courses/{own.id}/research-package/jobs"),
+                ("POST", "/export"),
+                *[("GET", f"/export-jobs/{old_job.id}{suffix}") for suffix in
+                  ("", "/download", "/download-link", "/signed-download")],
+            ]:
+                assert (await api.request(method, legacy + path, headers=admin_headers)).status_code == 410
+            assert (await api.get(f"{job_path}/{old_job.id}", headers=admin_headers)).status_code == 404
+
+            admin_created = await api.post(job_path, json={"profile": "research"}, headers=admin_headers)
+            assert admin_created.status_code == 202, admin_created.text
+            admin_job = await ExportJob.get(admin_created.json()["id"])
+            assert admin_job.requester_role == "admin"
+            admin_url = f"{job_path}/{admin_job.id}"
+            assert (await api.get(admin_url)).status_code == 404
+            assert (await api.get(admin_url, headers={"X-Actor": "other-admin"})).status_code == 404
+            assert (await api.get(job_path, headers=admin_headers)).json()["jobs"] == [admin_created.json()]
+
+            with zipfile.ZipFile(exports.export_path(admin_job), "w") as archive:
+                archive.writestr("groups.csv", "case_id\nexample")
+            admin_job.status = "completed"
+            await admin_job.save()
+            admin_ticket = await api.post(f"{admin_url}/download-ticket", headers=admin_headers)
+            assert admin_ticket.status_code == 200, admin_ticket.text
+            assert (await api.get(admin_ticket.json()["download_url"])).status_code == 200
+            await actors["admin"].set({User.is_active: False})
+            assert (await api.get(admin_ticket.json()["download_url"])).status_code == 403
 
             job = await ExportJob.get(submitted["id"])
             archive_path = exports.export_path(job)

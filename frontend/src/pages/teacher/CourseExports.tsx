@@ -34,13 +34,17 @@ function originalOptions(job: ExportJob): CreateExportJob {
   }
 }
 
-export default function CourseExports({ courseId, embedded = false }: { courseId: string; embedded?: boolean }) {
+export default function CourseExports({ courseId, embedded = false, administrative = false }: {
+  courseId: string
+  embedded?: boolean
+  administrative?: boolean
+}) {
   const panelId = useId()
   const [openedCourse, setOpenedCourse] = useState<string | null>(null)
   const expanded = openedCourse === courseId
 
   if (embedded) {
-    return <section aria-label="班级数据导出"><ExportPanel key={courseId} courseId={courseId} /></section>
+    return <section aria-label="班级数据导出"><ExportPanel key={courseId} courseId={courseId} administrative={administrative} /></section>
   }
 
   return (
@@ -53,18 +57,18 @@ export default function CourseExports({ courseId, embedded = false }: { courseId
         </button>
       </h2>
       <div id={panelId} hidden={!expanded}>
-        {expanded && <ExportPanel key={courseId} courseId={courseId} />}
+        {expanded && <ExportPanel key={courseId} courseId={courseId} administrative={administrative} />}
       </div>
     </section>
   )
 }
 
-function ExportPanel({ courseId }: { courseId: string }) {
+function ExportPanel({ courseId, administrative }: { courseId: string; administrative: boolean }) {
   const [load, setLoad] = useState<'loading' | 'ready' | 'error' | 'denied'>('loading')
   const [attempt, setAttempt] = useState(0)
   const [groups, setGroups] = useState<ExportGroup[]>([])
   const [jobs, setJobs] = useState<ExportJob[]>([])
-  const [profile, setProfile] = useState<ExportProfile>('participation')
+  const [profile, setProfile] = useState<ExportProfile>(administrative ? 'research' : 'participation')
   const [limitGroups, setLimitGroups] = useState(false)
   const [projectIds, setProjectIds] = useState<string[]>([])
   const [fromDate, setFromDate] = useState('')
@@ -205,7 +209,8 @@ function ExportPanel({ courseId }: { courseId: string }) {
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <label className="grid min-w-0 gap-1 text-xs font-medium">导出类型
             <select className={field} value={profile} onChange={event => setProfile(event.target.value as ExportProfile)}>
-              {Object.entries(profiles).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+              {Object.entries(profiles).filter(([id]) => !administrative || id !== 'participation')
+                .map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select>
           </label>
           <label className="grid min-w-0 gap-1 text-xs font-medium">小组范围

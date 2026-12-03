@@ -1,6 +1,5 @@
 import api from './client'
 import { API_ENDPOINTS } from '../../config/api'
-import { config } from '../../config/env'
 
 export interface User {
     id: string
@@ -134,33 +133,6 @@ export interface ActivityLog {
     timestamp: string
 }
 
-export interface ExportJob {
-    id: string
-    job_type: string
-    status: 'queued' | 'running' | 'completed' | 'failed' | 'expired'
-    course_id: string
-    course_name?: string
-    include_files: boolean
-    include_raw_heartbeat: boolean
-    progress: number
-    message: string
-    filename?: string
-    file_size: number
-    error?: string
-    created_at: string
-    started_at?: string | null
-    completed_at?: string | null
-    updated_at: string
-    download_url?: string | null
-}
-
-export interface ExportJobDownloadLink {
-    download_url: string
-    expires_at: string
-    filename?: string
-    file_size?: number
-}
-
 export interface BehaviorStreamItem {
     timestamp?: string
     metadata?: Record<string, unknown>
@@ -209,38 +181,6 @@ export interface DataProject {
     is_archived: boolean
     created_at: string
     updated_at: string
-}
-
-function triggerBlobDownload(blob: Blob, filename: string) {
-    const url = window.URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    link.style.display = 'none'
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-    window.setTimeout(() => window.URL.revokeObjectURL(url), 30000)
-}
-
-function filenameFromContentDisposition(header?: string): string | null {
-    if (!header) return null
-    const utf8Match = header.match(/filename\*=UTF-8''([^;]+)/i)
-    if (utf8Match?.[1]) {
-        try {
-            return decodeURIComponent(utf8Match[1])
-        } catch {
-            return utf8Match[1]
-        }
-    }
-    const fallbackMatch = header.match(/filename="?([^";]+)"?/i)
-    return fallbackMatch?.[1] || null
-}
-
-function absoluteDownloadUrl(pathOrUrl: string): string {
-    if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl
-    const baseUrl = config.apiBaseUrl || window.location.origin
-    return `${baseUrl.replace(/\/$/, '')}${pathOrUrl.startsWith('/') ? pathOrUrl : `/${pathOrUrl}`}`
 }
 
 export const adminService = {
@@ -432,55 +372,6 @@ export const adminService = {
     unarchiveDataProject: async (projectId: string) => {
         const response = await api.post(API_ENDPOINTS.ADMIN.DATA_PROJECT_UNARCHIVE(projectId))
         return response.data
-    },
-
-    exportResearchData: async (params: { project_id?: string, format?: 'json' | 'csv' }) => {
-        const response = await api.post(API_ENDPOINTS.ADMIN.DATA_EXPORT, undefined, {
-            params,
-            responseType: params.format === 'csv' ? 'blob' : 'json'
-        })
-        if (params.format === 'csv') {
-            const url = window.URL.createObjectURL(new Blob([response.data]))
-            const link = document.createElement('a')
-            link.href = url
-            link.setAttribute('download', `aiscl_research_export_${new Date().toISOString().slice(0, 10)}.csv`)
-            document.body.appendChild(link)
-            link.click()
-            document.body.removeChild(link)
-            window.URL.revokeObjectURL(url)
-            return
-        }
-        return response.data
-    },
-
-    exportCourseResearchPackage: async (courseId: string, params: { include_files?: boolean, include_raw_heartbeat?: boolean }) => {
-        const response = await api.get(API_ENDPOINTS.ADMIN.DATA_COURSE_RESEARCH_PACKAGE(courseId), {
-            params,
-            responseType: 'blob'
-        })
-        const filename = filenameFromContentDisposition(response.headers?.['content-disposition'])
-            || `aiscl_course_research_${courseId}_${new Date().toISOString().slice(0, 10)}.zip`
-        triggerBlobDownload(new Blob([response.data], { type: 'application/zip' }), filename)
-    },
-
-    createCourseResearchPackageJob: async (courseId: string, params: { include_files?: boolean, include_raw_heartbeat?: boolean }): Promise<ExportJob> => {
-        const response = await api.post(API_ENDPOINTS.ADMIN.DATA_COURSE_RESEARCH_PACKAGE_JOBS(courseId), params)
-        return response.data
-    },
-
-    getExportJob: async (jobId: string): Promise<ExportJob> => {
-        const response = await api.get(API_ENDPOINTS.ADMIN.DATA_EXPORT_JOB(jobId))
-        return response.data
-    },
-
-    getExportJobDownloadLink: async (jobId: string): Promise<ExportJobDownloadLink> => {
-        const response = await api.get(API_ENDPOINTS.ADMIN.DATA_EXPORT_JOB_DOWNLOAD_LINK(jobId))
-        return response.data
-    },
-
-    downloadExportJob: async (job: ExportJob) => {
-        const link = await adminService.getExportJobDownloadLink(job.id)
-        window.location.assign(absoluteDownloadUrl(link.download_url))
     },
 
     backupConfigs: async () => {

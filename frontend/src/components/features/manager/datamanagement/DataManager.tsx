@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Archive, BarChart3, Database, Download, FileArchive, Loader2, RotateCcw, ShieldAlert, Trash2 } from 'lucide-react'
+import { Archive, BarChart3, Database, FileArchive, Loader2, RotateCcw, ShieldAlert, Trash2 } from 'lucide-react'
 import { Button, Input, Badge } from '../../../ui'
-import { adminService, type DataProject, type DataRetentionPreview, type DataStorageOverview, type DataStorageProject, type ExportJob } from '../../../../services/api/admin'
+import { adminService, type DataProject, type DataRetentionPreview, type DataStorageOverview, type DataStorageProject } from '../../../../services/api/admin'
 import { courseService, type Course } from '../../../../services/api/course'
+import CourseExports from '../../../../pages/teacher/CourseExports'
 
 export default function DataManager() {
     const [overview, setOverview] = useState<DataStorageOverview | null>(null)
@@ -10,17 +11,12 @@ export default function DataManager() {
     const [projects, setProjects] = useState<DataProject[]>([])
     const [courses, setCourses] = useState<Course[]>([])
     const [selectedCourseId, setSelectedCourseId] = useState('')
-    const [includeFiles, setIncludeFiles] = useState(false)
-    const [includeRawHeartbeat, setIncludeRawHeartbeat] = useState(false)
     const [retention, setRetention] = useState<DataRetentionPreview | null>(null)
     const [search, setSearch] = useState('')
     const [olderThanDays, setOlderThanDays] = useState(90)
     const [notice, setNotice] = useState('')
-    const [exportJob, setExportJob] = useState<ExportJob | null>(null)
     const [isLoading, setIsLoading] = useState(true)
     const [isBusy, setIsBusy] = useState(false)
-    const [isExportingCourse, setIsExportingCourse] = useState(false)
-    const [isDownloadingExport, setIsDownloadingExport] = useState(false)
 
     const fetchAll = useCallback(async () => {
         try {
@@ -37,7 +33,7 @@ export default function DataManager() {
             setRetention(retentionData)
             setProjects(projectData.items || [])
             setCourses(courseData)
-            setSelectedCourseId((current) => current || courseData[0]?.id || '')
+            setSelectedCourseId((current) => courseData.some((item) => item.id === current) ? current : courseData[0]?.id || '')
         } catch (error) {
             console.error('Failed to load data manager:', error)
             setNotice('数据管理信息加载失败，请检查管理员权限或后端状态。')
@@ -119,62 +115,6 @@ export default function DataManager() {
         window.URL.revokeObjectURL(url)
     }
 
-    const downloadCourseResearchPackage = async () => {
-        if (!selectedCourseId) {
-            setNotice('请先选择要导出的班级。')
-            return
-        }
-        try {
-            setIsExportingCourse(true)
-            const job = await adminService.createCourseResearchPackageJob(selectedCourseId, {
-                include_files: includeFiles,
-                include_raw_heartbeat: includeRawHeartbeat,
-            })
-            setExportJob(job)
-            const course = courses.find((item) => item.id === selectedCourseId)
-            setNotice(`已创建班级研究数据包导出任务：${course?.name || selectedCourseId}`)
-        } catch (error) {
-            console.error('Failed to export course research package:', error)
-            setNotice(await getDownloadErrorDetail(error, '班级研究数据包导出任务创建失败，请检查后端日志或稍后重试。'))
-        } finally {
-            setIsExportingCourse(false)
-        }
-    }
-
-    useEffect(() => {
-        if (!exportJob?.id || !['queued', 'running'].includes(exportJob.status)) return
-        const timer = window.setInterval(async () => {
-            try {
-                const latest = await adminService.getExportJob(exportJob.id)
-                setExportJob(latest)
-                if (latest.status === 'completed') {
-                    setNotice('班级研究数据包已生成，可以下载。')
-                }
-                if (latest.status === 'failed') {
-                    setNotice(`班级研究数据包生成失败：${latest.error || latest.message || '未知错误'}`)
-                }
-            } catch (error) {
-                console.error('Failed to refresh export job:', error)
-            }
-        }, 2500)
-        return () => window.clearInterval(timer)
-    }, [exportJob?.id, exportJob?.status])
-
-    const downloadCompletedExportJob = async () => {
-        if (!exportJob || exportJob.status !== 'completed' || isDownloadingExport) return
-        try {
-            setIsDownloadingExport(true)
-            setNotice('正在下载班级研究数据包，请稍候。文件较大时浏览器可能需要等待几秒。')
-            await adminService.downloadExportJob(exportJob)
-            setNotice('已触发下载。如果浏览器没有弹出下载，请检查是否拦截了下载，或稍后重试。')
-        } catch (error) {
-            console.error('Failed to download export job:', error)
-            setNotice(await getDownloadErrorDetail(error, '下载导出文件失败，请稍后重试。'))
-        } finally {
-            setIsDownloadingExport(false)
-        }
-    }
-
     if (isLoading) {
         return (
             <div className="flex h-[420px] items-center justify-center text-slate-400">
@@ -205,10 +145,6 @@ export default function DataManager() {
                         <FileArchive className="h-4 w-4" />
                         配置备份
                     </Button>
-                    <Button className="gap-2 bg-indigo-600 text-white hover:bg-indigo-700" onClick={() => adminService.exportResearchData({ format: 'csv' })}>
-                        <Download className="h-4 w-4" />
-                        导出研究数据
-                    </Button>
                 </div>
             </div>
 
@@ -221,102 +157,24 @@ export default function DataManager() {
                 <MetricCard label="聊天/AI记录" value={(overview?.group_chat_count || 0) + (overview?.ai_message_count || 0)} hint="群聊与 AI 对话" />
             </div>
 
-            <section className="rounded-2xl border border-indigo-100 bg-white p-6 shadow-sm">
-                <div className="mb-5 flex flex-col gap-3 border-b border-slate-100 pb-4 lg:flex-row lg:items-start lg:justify-between">
-                    <div>
-                        <h3 className="flex items-center gap-2 text-lg font-bold text-slate-800">
-                            <FileArchive className="h-5 w-5 text-indigo-600" />
-                            班级研究数据包
-                        </h3>
-                        <p className="mt-1 max-w-3xl text-sm leading-6 text-slate-500">
-                            默认生成轻量研究包：以小组为主要分析单位，按小组隔离 process/content 数据，并通过 event_id、content_ref 对齐行为与对话、文档、AI 回复等内容。资料文件和原始心跳只在复核时按需附带。
-                        </p>
-                    </div>
-                    <Button
-                        disabled={isExportingCourse || !selectedCourseId}
-                        onClick={downloadCourseResearchPackage}
-                        className="gap-2 bg-indigo-600 text-white hover:bg-indigo-700"
+            <section className="space-y-3 border-y border-slate-200 py-4">
+                <h3 className="text-base font-semibold">班级数据导出</h3>
+                <label className="grid max-w-sm gap-1 text-sm font-medium">
+                    选择班级
+                    <select
+                        value={selectedCourseId}
+                        onChange={(event) => setSelectedCourseId(event.target.value)}
+                        className="w-full min-w-0 rounded-md border border-slate-200 bg-white px-3 py-2"
                     >
-                        {isExportingCourse ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
-                        导出班级数据包
-                    </Button>
-                </div>
-                <div className="grid gap-4 lg:grid-cols-[minmax(260px,0.8fr)_1fr]">
-                    <label className="space-y-2">
-                        <span className="text-sm font-semibold text-slate-700">选择班级</span>
-                        <select
-                            value={selectedCourseId}
-                            onChange={(event) => setSelectedCourseId(event.target.value)}
-                            className="w-full rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none transition focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
-                        >
-                            {courses.length === 0 ? <option value="">暂无班级</option> : null}
-                            {courses.map((course) => (
-                                <option key={course.id} value={course.id}>
-                                    {course.name}{course.semester ? ` · ${course.semester}` : ''}
-                                </option>
-                            ))}
-                        </select>
-                    </label>
-                    <div className="grid gap-3 md:grid-cols-2">
-                        <label className="flex items-start gap-3 rounded-2xl border border-slate-100 bg-slate-50 p-4">
-                            <input
-                                type="checkbox"
-                                checked={includeFiles}
-                                onChange={(event) => setIncludeFiles(event.target.checked)}
-                                className="mt-1 h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-                            />
-                            <span>
-                                <span className="block text-sm font-bold text-slate-800">附带资料文件</span>
-                                <span className="mt-1 block text-xs leading-5 text-slate-500">额外打包资源、任务成果附件和文档 HTML；文件多时会显著延长导出时间，默认不勾选。</span>
-                            </span>
-                        </label>
-                        <label className="flex items-start gap-3 rounded-2xl border border-slate-100 bg-slate-50 p-4">
-                            <input
-                                type="checkbox"
-                                checked={includeRawHeartbeat}
-                                onChange={(event) => setIncludeRawHeartbeat(event.target.checked)}
-                                className="mt-1 h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-                            />
-                            <span>
-                                <span className="block text-sm font-bold text-slate-800">附带原始心跳</span>
-                                <span className="mt-1 block text-xs leading-5 text-slate-500">默认只导出会话化心跳；原始心跳量大，通常只在复核时使用。</span>
-                            </span>
-                        </label>
-                    </div>
-                </div>
-                {exportJob ? (
-                    <div className="mt-4 rounded-2xl border border-indigo-100 bg-indigo-50/70 p-4">
-                        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-                            <div className="min-w-0">
-                                <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-slate-800">
-                                    <span>导出任务</span>
-                                    <Badge variant={exportJob.status === 'completed' ? 'default' : exportJob.status === 'failed' ? 'destructive' : 'secondary'}>
-                                        {exportJob.status === 'completed' ? '已完成' : exportJob.status === 'failed' ? '失败' : exportJob.status === 'running' ? '生成中' : '排队中'}
-                                    </Badge>
-                                    <span className="text-xs font-mono text-slate-400">{exportJob.id}</span>
-                                </div>
-                                <p className="mt-1 text-xs leading-5 text-slate-500">
-                                    {exportJob.message || '正在处理导出任务。'}{exportJob.error ? ` ${exportJob.error}` : ''}
-                                </p>
-                            </div>
-                            <Button
-                                variant={exportJob.status === 'completed' ? 'default' : 'outline'}
-                                disabled={exportJob.status !== 'completed' || isDownloadingExport}
-                                onClick={downloadCompletedExportJob}
-                                className={exportJob.status === 'completed' ? 'gap-2 bg-indigo-600 text-white hover:bg-indigo-700' : 'gap-2'}
-                            >
-                                {exportJob.status === 'running' || exportJob.status === 'queued' || isDownloadingExport ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
-                                {isDownloadingExport ? '下载中...' : exportJob.status === 'completed' ? '下载数据包' : `${exportJob.progress || 0}%`}
-                            </Button>
-                        </div>
-                        <div className="mt-3 h-2 overflow-hidden rounded-full bg-white">
-                            <div
-                                className={`h-full rounded-full ${exportJob.status === 'failed' ? 'bg-red-500' : 'bg-indigo-600'}`}
-                                style={{ width: `${Math.max(4, Math.min(100, exportJob.progress || 0))}%` }}
-                            />
-                        </div>
-                    </div>
-                ) : null}
+                        {courses.length === 0 && <option value="">暂无班级</option>}
+                        {courses.map((course) => (
+                            <option key={course.id} value={course.id}>
+                                {course.name}{course.semester ? ` · ${course.semester}` : ''}
+                            </option>
+                        ))}
+                    </select>
+                </label>
+                {selectedCourseId && <CourseExports courseId={selectedCourseId} embedded administrative />}
             </section>
 
             <div className="grid gap-6 xl:grid-cols-[1fr_0.9fr]">
@@ -463,22 +321,4 @@ function getErrorDetail(error: unknown, fallback: string) {
         }
     }
     return fallback
-}
-
-async function getDownloadErrorDetail(error: unknown, fallback: string) {
-    if (typeof error === 'object' && error !== null && 'response' in error) {
-        const response = (error as { response?: { data?: unknown } }).response
-        if (response?.data instanceof Blob) {
-            try {
-                const text = await response.data.text()
-                const payload = JSON.parse(text) as { detail?: unknown }
-                if (typeof payload.detail === 'string') {
-                    return payload.detail
-                }
-            } catch {
-                return fallback
-            }
-        }
-    }
-    return getErrorDetail(error, fallback)
 }

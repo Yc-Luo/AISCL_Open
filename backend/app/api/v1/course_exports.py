@@ -1,4 +1,4 @@
-"""Class-scoped export tasks and browser-native downloads for teachers."""
+"""Class-scoped export tasks and browser-native downloads."""
 
 import hashlib
 import hmac
@@ -22,7 +22,7 @@ from app.repositories.course import Course
 from app.repositories.export_job import TEACHER_COURSE_EXPORT, ExportJob
 from app.repositories.project import Project
 from app.repositories.user import User
-from app.services.teacher_course_exports import export_path, is_downloadable, queue_teacher_export
+from app.services.teacher_course_exports import can_export_course, export_path, is_downloadable, queue_teacher_export
 
 router = APIRouter(prefix="/courses", tags=["course-exports"])
 DOWNLOAD_COOKIE = "aiscl_teacher_export"
@@ -51,24 +51,28 @@ class TeacherExportRequest(BaseModel):
         return self
 
 
-async def _owned_course(course_id: PydanticObjectId, teacher: User) -> Course:
-    if teacher.role != "teacher" or not teacher.is_active or teacher.is_banned:
-        raise HTTPException(status_code=403, detail="仅任课教师可导出班级数据。")
+async def _authorized_course(course_id: PydanticObjectId, actor: User) -> Course:
+    if actor.role not in {"teacher", "admin"} or not actor.is_active or actor.is_banned:
+        raise HTTPException(status_code=403, detail="没有班级导出权限。")
     course = await Course.get(course_id)
     if not course:
         raise HTTPException(status_code=404, detail="找不到班级。")
-    if course.teacher_id != str(teacher.id):
-        raise HTTPException(status_code=403, detail="仅任课教师可导出班级数据。")
+    if not can_export_course(actor, course):
+        raise HTTPException(status_code=403, detail="没有该班级导出权限。")
     return course
 
 
-def _job_filter(course_id: PydanticObjectId, teacher: User) -> dict:
-    return {"course_id": str(course_id), "requested_by": str(teacher.id), "job_type": TEACHER_COURSE_EXPORT}
+def _job_filter(course_id: PydanticObjectId, actor: User) -> dict:
+    role = actor.role if actor.role == "admin" else {"$in": ["teacher", None]}
+    return {
+        "course_id": str(course_id), "requested_by": str(actor.id),
+        "job_type": TEACHER_COURSE_EXPORT, "requester_role": role,
+    }
 
 
-async def _owned_job(course_id: PydanticObjectId, job_id: PydanticObjectId, teacher: User) -> ExportJob:
-    await _owned_course(course_id, teacher)
-    job = await ExportJob.find_one({**_job_filter(course_id, teacher), "_id": job_id})
+async def _owned_job(course_id: PydanticObjectId, job_id: PydanticObjectId, actor: User) -> ExportJob:
+    await _authorized_course(course_id, actor)
+    job = await ExportJob.find_one({**_job_filter(course_id, actor), "_id": job_id})
     if not job:
         raise HTTPException(status_code=404, detail="找不到该导出任务。")
     return job
@@ -106,14 +110,14 @@ def _download_path(course_id: PydanticObjectId, job_id: PydanticObjectId) -> str
 
 @router.get("/{course_id}/export-groups")
 async def get_export_groups(course_id: PydanticObjectId, current_user: User = Depends(get_current_user)) -> dict:
-    await _owned_course(course_id, current_user)
+    await _authorized_course(course_id, current_user)
     groups = await Project.find({"course_id": str(course_id), "is_template": {"$ne": True}}).sort("name").to_list()
     return {"groups": [{"id": str(group.id), "name": group.name, "is_archived": group.is_archived} for group in groups]}
 
 
 @router.get("/{course_id}/export-jobs")
 async def list_export_jobs(course_id: PydanticObjectId, current_user: User = Depends(get_current_user)) -> dict:
-    await _owned_course(course_id, current_user)
+    await _authorized_course(course_id, current_user)
     jobs = await ExportJob.find(_job_filter(course_id, current_user)).sort("-created_at", "-_id").limit(10).to_list()
     return {"jobs": [_job_response(job) for job in jobs]}
 
@@ -122,7 +126,9 @@ async def list_export_jobs(course_id: PydanticObjectId, current_user: User = Dep
 async def create_export_job(
     course_id: PydanticObjectId, selection: TeacherExportRequest, current_user: User = Depends(get_current_user),
 ) -> dict:
-    course = await _owned_course(course_id, current_user)
+    course = await _authorized_course(course_id, current_user)
+    if current_user.role == "admin" and selection.profile == "participation":
+        raise HTTPException(status_code=403, detail="参与情况包仅向任课教师开放。")
     query = {"course_id": str(course_id), "is_template": {"$ne": True}}
     selected_ids = set(selection.project_ids or [])
     if selected_ids:
@@ -138,6 +144,7 @@ async def create_export_job(
         course_id=str(course_id),
         course_name=course.name,
         requested_by=str(current_user.id),
+        requester_role=current_user.role,
         export_profile=selection.profile,
         project_ids=[str(group.id) for group in groups],
         from_date=selection.from_date.isoformat() if selection.from_date else None,
@@ -190,10 +197,10 @@ async def download_export(course_id: PydanticObjectId, job_id: PydanticObjectId,
     job = await ExportJob.find_one({"_id": job_id, "course_id": str(course_id), "job_type": TEACHER_COURSE_EXPORT})
     if not job or not hmac.compare_digest(ticket[2], _download_mac(job, int(ticket[1]))):
         raise HTTPException(status_code=403, detail="下载凭证无效或已过期，请返回班级重新下载。")
-    teacher = await User.get(job.requested_by)
-    if not teacher:
-        raise HTTPException(status_code=403, detail="账号不可用。")
-    await _owned_course(course_id, teacher)
+    actor = await User.get(job.requested_by)
+    if not actor or actor.role != job.requester_role:
+        raise HTTPException(status_code=403, detail="导出权限已变更。")
+    await _authorized_course(course_id, actor)
     if not is_downloadable(job):
         raise HTTPException(status_code=409, detail="下载文件尚未就绪或已过期。")
     return FileResponse(

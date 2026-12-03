@@ -1,4 +1,4 @@
-"""Background archive jobs for the teacher console (one deployed backend worker)."""
+"""Shared course archive jobs (one deployed backend worker)."""
 
 import asyncio
 import logging
@@ -28,6 +28,12 @@ def _now() -> datetime:
 
 def export_path(job: ExportJob) -> Path:
     return EXPORT_DIR / f"{job.id}.zip"
+
+
+def can_export_course(actor: User, course: Course) -> bool:
+    return actor.is_active and not actor.is_banned and (
+        actor.role == "admin" or (actor.role == "teacher" and course.teacher_id == str(actor.id))
+    )
 
 
 def is_downloadable(job: ExportJob) -> bool:
@@ -89,9 +95,9 @@ async def _run_teacher_export(job: ExportJob) -> None:
 
         async with _archive_slot:
             course = await Course.get(job.course_id)
-            teacher = await User.get(job.requested_by)
-            if (not course or course.teacher_id != job.requested_by or not teacher
-                    or teacher.role != "teacher" or not teacher.is_active or teacher.is_banned):
+            actor = await User.get(job.requested_by)
+            if (not course or not actor or actor.role != job.requester_role
+                    or not can_export_course(actor, course)):
                 raise ValueError("Course export authorization is no longer valid")
 
             job.status, job.progress, job.message = "running", 10, "正在读取选定班级的数据。"

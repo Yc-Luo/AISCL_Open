@@ -128,6 +128,19 @@ it('validates ranges and only submits filters supported by the selected profile'
   expect(post).toHaveBeenLastCalledWith(base, { profile: 'participation', through_date: '2026-11-10' }, anySignal)
 })
 
+it('uses the shared course jobs for administration and defaults to research without the teacher roster profile', async () => {
+  post.mockResolvedValue({ data: job({ profile: 'research' }) })
+  render(<CourseExports courseId="spring" embedded administrative />)
+  await screen.findByRole('button', { name: '创建导出' })
+  const type = screen.getByRole<HTMLSelectElement>('combobox', { name: '导出类型' })
+  expect(type.value).toBe('research')
+  expect([...type.options].map(option => option.value)).toEqual(['artifacts', 'research'])
+  expect(screen.queryByRole('checkbox', { name: /心跳/ })).toBeNull()
+  fireEvent.click(createButton())
+  await screen.findByText('· 排队中')
+  expect(post).toHaveBeenCalledWith(base, { profile: 'research' }, anySignal)
+})
+
 it('polls queued and running jobs, recovers from a transient error and stops at completion', async () => {
   vi.useFakeTimers()
   history([job()])
