@@ -40,24 +40,6 @@ def _selected_roles(ai_meta: Optional[dict]) -> list[str]:
     return roles[:4]
 
 
-def _response_type_from_event(event_type: str, event_domain: Optional[str] = None) -> str:
-    if event_type in {"peer_message_send", "peer_image_send"}:
-        return "continued_discussion"
-    if event_domain == "shared_record" or event_type in {"shared_record_content_commit", "document_save"}:
-        return "edited_document"
-    if event_domain == "wiki" or event_type.startswith("wiki_item_"):
-        return "created_wiki"
-    if event_domain == "inquiry_structure" or event_type in {"node_add", "node_content_commit", "edge_add"}:
-        return "updated_inquiry_node"
-    if event_type in {"resource_upload", "file_upload", "peer_image_send"}:
-        return "uploaded_resource"
-    if event_type in {"teacher_help_request_create", "teacher_help_request"}:
-        return "asked_teacher"
-    if event_type in {"task_submit", "course_task_submit"}:
-        return "submitted_task"
-    return "acknowledged"
-
-
 class ScaffoldRoundMemoryService:
     """Persist experimental AI scaffold rounds and their follow-up evidence."""
 
@@ -142,50 +124,6 @@ class ScaffoldRoundMemoryService:
         return str(round_memory.id)
 
     @staticmethod
-    async def record_followup_event(
-        *,
-        project_id: str,
-        group_id: str,
-        stage_id: Optional[str],
-        user_id: Optional[str],
-        event_type: str,
-        event_domain: Optional[str],
-        source_id: Optional[str],
-    ) -> int:
-        """Attach a student follow-up event to recent pending scaffold rounds."""
-        now = datetime.utcnow()
-        query: Dict[str, Any] = {
-            "project_id": project_id,
-            "group_id": group_id,
-            "condition_type": "experimental",
-            "outcome_label": "pending",
-            "followup_window_start": {"$lte": now},
-            "followup_window_end": {"$gte": now},
-        }
-        if stage_id:
-            query["$or"] = [{"stage_id": stage_id}, {"stage_id": None}]
-
-        rounds = await ScaffoldRoundMemory.find(query).sort("-created_at").limit(3).to_list()
-        response_type = _response_type_from_event(event_type, event_domain)
-        updated = 0
-        for round_memory in rounds:
-            round_memory.followup_events.append(
-                {
-                    "event_type": event_type,
-                    "event_domain": event_domain,
-                    "source_id": source_id,
-                    "user_id": user_id,
-                    "event_time": now.isoformat(),
-                }
-            )
-            round_memory.student_response_type = response_type
-            round_memory.outcome_label = response_type
-            round_memory.updated_at = now
-            await round_memory.save()
-            updated += 1
-        return updated
-
-    @staticmethod
     async def get_recent_rounds(
         *,
         project_id: str,
@@ -204,13 +142,18 @@ class ScaffoldRoundMemoryService:
         return await ScaffoldRoundMemory.find(query).sort("-created_at").limit(limit).to_list()
 
     @staticmethod
-    def format_for_prompt(rounds: list[ScaffoldRoundMemory]) -> str:
-        """Format recent scaffold outcomes for model context."""
+    def format_for_prompt(rounds: list[ScaffoldRoundMemory], evidence: dict[str, set[str]]) -> str:
+        """Do not treat legacy window-based outcome labels as evidence."""
         if not rounds:
             return ""
-        lines = ["最近支架回合记忆（仅限本小组）："]
+        lines = ["最近支架回合记忆（仅限本小组）：引用或关联不代表采纳，无关联记录也不代表忽略。"]
         for round_memory in rounds:
-            outcome = round_memory.outcome_label or "pending"
+            kinds = evidence.get(round_memory.output_message_id or "", set())
+            labels = [
+                label for kind, label in (("quoted_reply", "有引用回复"), ("document_revision", "有关联的共享文档保存版本"))
+                if kind in kinds
+            ]
+            outcome = "、".join(labels) or "未记录可核对的回应"
             role = round_memory.primary_role or "AISCL智能助手"
             preview = " ".join((round_memory.response_text or "").split())[:160]
             lines.append(f"- [{role}/{outcome}] {preview}")

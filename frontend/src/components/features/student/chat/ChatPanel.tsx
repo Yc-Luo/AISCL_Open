@@ -12,6 +12,7 @@ import {
   ZoomOut,
   Download,
   Reply,
+  Link2,
   Undo2
 } from 'lucide-react'
 import { storageService } from '../../../../services/api/storage'
@@ -31,6 +32,7 @@ import { trackingService } from '../../../../services/tracking/TrackingService'
 import { useContextStore } from '../../../../stores/contextStore'
 import { Toast } from '../../../ui/Toast'
 import AIResponseRenderer from '../ai/AIResponseRenderer'
+import ScaffoldDocumentLinkDialog from './ScaffoldDocumentLinkDialog'
 
 interface ChatPanelProps {
   projectId: string
@@ -76,6 +78,7 @@ const mergeHistoryAndLive = (history: ChatMessage[], live: ChatMessage[]) => {
         ai_meta: message.ai_meta ?? saved.ai_meta,
         teacher_support: message.teacher_support ?? saved.teacher_support,
         teacher_help_request: message.teacher_help_request ?? saved.teacher_help_request,
+        reply_to: saved.reply_to ?? message.reply_to,
         file_info: message.file_info ?? saved.file_info,
       })
     }
@@ -90,6 +93,7 @@ interface ProjectMemberRef {
 interface ChatHistoryMessageResponse {
   id: string
   client_message_id?: string
+  reply_to?: string
   user_id: string
   username: string
   avatar_url?: string
@@ -149,6 +153,7 @@ function ProjectChatPanel({ projectId, isActive = true, onUnreadChange, onMentio
   const [lightboxRotation, setLightboxRotation] = useState(0)
   const [contextMenu, setContextMenu] = useState<{ x: number, y: number, message: ChatMessage } | null>(null)
   const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null)
+  const [linkingMessage, setLinkingMessage] = useState<string | null>(null)
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null)
 
   const [{ history, nextCursor }, setHistoryPage] = useState<{
@@ -418,6 +423,7 @@ function ProjectChatPanel({ projectId, isActive = true, onUnreadChange, onMentio
   }
 
   const handleReplyMessage = (msg: ChatMessage) => {
+    if (msg.is_streaming) return
     setReplyingTo(msg)
     setContextMenu(null)
     inputRef.current?.focus()
@@ -761,7 +767,8 @@ function ProjectChatPanel({ projectId, isActive = true, onUnreadChange, onMentio
         >
           <button
             onClick={() => handleReplyMessage(contextMenu.message)}
-            className="w-full px-4 py-2.5 text-left text-sm text-gray-700 hover:bg-indigo-50 flex items-center gap-3 transition-colors"
+            disabled={contextMenu.message.is_streaming}
+            className="w-full px-4 py-2.5 text-left text-sm text-gray-700 hover:bg-indigo-50 flex items-center gap-3 transition-colors disabled:opacity-50"
           >
             <Reply className="w-4 h-4 text-indigo-500" />
             <span>引用回复</span>
@@ -777,6 +784,10 @@ function ProjectChatPanel({ projectId, isActive = true, onUnreadChange, onMentio
           )}
         </div>
       )}
+
+      {linkingMessage && <ScaffoldDocumentLinkDialog
+        projectId={projectId} messageId={linkingMessage} onClose={() => setLinkingMessage(null)}
+        onLinked={() => { setLinkingMessage(null); setToast({ message: '已关联共享文档版本。', type: 'success' }) }} />}
 
       <div ref={messageListRef} onScroll={handleMessageListScroll} className="flex-1 overflow-y-auto p-4 space-y-2">
         {(nextCursor || historyError) && (
@@ -819,6 +830,9 @@ function ProjectChatPanel({ projectId, isActive = true, onUnreadChange, onMentio
           const replyMessage = msg.reply_to
             ? displayedMessages.find(m => m.id === msg.reply_to || getMessageKey(m) === msg.reply_to)
             : null
+          const canLinkRevision = user?.role === 'student' && !msg.is_streaming && !msg.isPending
+            && (msg.user_id === 'ai_assistant' || msg.user_id.startsWith('auto_prompt:'))
+            && !msg.ai_meta?.routing_summary?.some(item => ['空回复兜底提示', '生成失败兜底提示'].includes(item))
 
           return (
             <div
@@ -868,7 +882,7 @@ function ProjectChatPanel({ projectId, isActive = true, onUnreadChange, onMentio
                     {msg.reply_to && (
                       <div className={`mb-2 p-2 rounded-lg text-xs border-l-2 bg-black/5 flex flex-col gap-0.5 max-w-full overflow-hidden ${msg.user_id === user?.id ? 'border-white/30 text-white/70' : 'border-indigo-400 text-gray-500'
                         }`}>
-                        <div className="font-semibold">{replyMessage?.username || '已删除消息'}</div>
+                        <div className="font-semibold">{replyMessage?.username || '引用消息未加载'}</div>
                         <div className="truncate">{replyMessage?.content || (replyMessage?.message_type === 'file' ? '[图片]' : '消息不可读')}</div>
                       </div>
                     )}
@@ -878,11 +892,23 @@ function ProjectChatPanel({ projectId, isActive = true, onUnreadChange, onMentio
                         <span className="text-xs font-semibold truncate max-w-[120px]">
                           {msg.user_id === user?.id ? user.username : msg.username}
                         </span>
-                        <span className="text-[10px] whitespace-nowrap">
-                          {new Date(normalizeChatTimestamp(msg.timestamp)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <span className="text-[10px] whitespace-nowrap">
+                            {new Date(normalizeChatTimestamp(msg.timestamp)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                          {canLinkRevision && <button type="button" title="关联共享文档版本" aria-label="关联共享文档版本"
+                            onClick={() => setLinkingMessage(getMessageKey(msg))}
+                            className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-indigo-700 hover:bg-indigo-100">
+                            <Link2 size={15} aria-hidden="true" />
+                          </button>}
+                        </div>
                       </div>
                     )}
+                    {!shouldShowHeader && canLinkRevision && <button type="button" title="关联共享文档版本" aria-label="关联共享文档版本"
+                      onClick={() => setLinkingMessage(getMessageKey(msg))}
+                      className="ml-auto grid h-7 w-7 place-items-center rounded-md text-indigo-700 hover:bg-indigo-100">
+                      <Link2 size={15} aria-hidden="true" />
+                    </button>}
 
                     {msg.ai_meta && (
                       <div className="mb-2 rounded-lg border border-indigo-100 bg-indigo-50/80 px-3 py-2 text-xs text-indigo-800">

@@ -725,7 +725,7 @@ async def _process_ai_reply(
                 ],
             }
 
-        async def emit_partial(content: str) -> None:
+        async def emit_partial(content: str, *, streaming: bool = True) -> None:
             response_op = {
                 "id": str(uuid.uuid4()),
                 "module": "chat",
@@ -735,6 +735,7 @@ async def _process_ai_reply(
                 "data": {
                     "messageId": message_id,
                     "content": content,
+                    "isStreaming": streaming,
                     "mentions": [],
                     "aiMeta": ai_meta,
                     "sender": {
@@ -906,60 +907,59 @@ async def _process_ai_reply(
         )
         await chat_log.insert()
         
-        # Log activity
-        await activity_service.log_activity(
-            project_id=project_id,
-            user_id=ai_user_id,
-            module="chat",
-            action="reply",
-            metadata={
-                "length": len(final_response),
-                "stage_memory_id": stage_memory.get("memory_id"),
-                "stage_memory_version": stage_memory.get("version"),
-                "group_state_memory_id": group_state.get("memory_id"),
-                "group_state_memory_version": group_state.get("version"),
-                "read_memory_ids": experimental_memory.get("read_memory_ids", []),
-                "collaboration_optimization": experimental_memory.get("collaboration_optimization", {}),
-                "group_memory_message_count": group_memory.get("message_count", 0),
-                "group_peer_message_count": group_memory.get("peer_message_count", 0),
-                "group_ai_interaction_count": group_memory.get("ai_interaction_count", 0),
-            }
-        )
-
-        if shared_memory_enabled:
-            scaffold_round_id = await scaffold_round_memory_service.record_ai_round(
-                project=project,
+        try:
+            # Log activity
+            await activity_service.log_activity(
                 project_id=project_id,
-                group_id=room_id,
-                stage_id=current_stage,
-                experiment_version=experiment_version,
-                input_message_id=current_message_id,
-                output_message_id=str(chat_log.id),
-                response_text=final_response,
-                ai_meta=ai_meta,
-                read_memory_ids=experimental_memory.get("read_memory_ids", []),
-                retrieval_sources=[
-                    {
-                        "stage_memory_id": stage_memory.get("memory_id"),
-                        "group_state_memory_id": group_state.get("memory_id"),
-                        "learning_object_count": len(experimental_memory.get("learning_objects") or []),
-                        "scaffold_round_count": len(experimental_memory.get("scaffold_rounds") or []),
-                        "collaboration_optimization": experimental_memory.get("collaboration_optimization", {}),
-                    }
-                ],
-                trigger_type="manual_mention",
-                trigger_reason=(routing_context or {}).get("rule_type") or "group_ai_mention",
-                response_style="fallback" if "空回复兜底提示" in (ai_meta or {}).get("routing_summary", []) else "student_scaffold",
-            )
-            if scaffold_round_id:
-                chat_log.metadata = {
-                    **(chat_log.metadata or {}),
-                    "scaffold_round_memory_id": scaffold_round_id,
+                user_id=ai_user_id,
+                module="chat",
+                action="reply",
+                metadata={
+                    "length": len(final_response),
+                    "stage_memory_id": stage_memory.get("memory_id"),
+                    "stage_memory_version": stage_memory.get("version"),
+                    "group_state_memory_id": group_state.get("memory_id"),
+                    "group_state_memory_version": group_state.get("version"),
+                    "read_memory_ids": experimental_memory.get("read_memory_ids", []),
+                    "collaboration_optimization": experimental_memory.get("collaboration_optimization", {}),
+                    "group_memory_message_count": group_memory.get("message_count", 0),
+                    "group_peer_message_count": group_memory.get("peer_message_count", 0),
+                    "group_ai_interaction_count": group_memory.get("ai_interaction_count", 0),
                 }
-                await chat_log.save()
+            )
 
-        if final_response != displayed_response:
-            await emit_partial(final_response)
+            if shared_memory_enabled:
+                scaffold_round_id = await scaffold_round_memory_service.record_ai_round(
+                    project=project,
+                    project_id=project_id,
+                    group_id=room_id,
+                    stage_id=current_stage,
+                    experiment_version=experiment_version,
+                    input_message_id=current_message_id,
+                    output_message_id=str(chat_log.id),
+                    response_text=final_response,
+                    ai_meta=ai_meta,
+                    read_memory_ids=experimental_memory.get("read_memory_ids", []),
+                    retrieval_sources=[
+                        {
+                            "stage_memory_id": stage_memory.get("memory_id"),
+                            "group_state_memory_id": group_state.get("memory_id"),
+                            "learning_object_count": len(experimental_memory.get("learning_objects") or []),
+                            "scaffold_round_count": len(experimental_memory.get("scaffold_rounds") or []),
+                            "collaboration_optimization": experimental_memory.get("collaboration_optimization", {}),
+                        }
+                    ],
+                    trigger_type="manual_mention",
+                    trigger_reason=(routing_context or {}).get("rule_type") or "group_ai_mention",
+                    response_style="fallback" if "空回复兜底提示" in (ai_meta or {}).get("routing_summary", []) else "student_scaffold",
+                )
+                if scaffold_round_id:
+                    await chat_log.set({"metadata.scaffold_round_memory_id": scaffold_round_id})
+        except Exception:
+            logger.exception("Failed to record AI reply research metadata in project %s", project_id)
+
+        # A streamed bubble can only be quoted once its persisted ID is resolvable.
+        await emit_partial(final_response, streaming=False)
 
         if shared_memory_enabled:
             asyncio.create_task(
@@ -1170,7 +1170,7 @@ async def handle_chat_op(sio, sid, data, user_id):
                 learning_object_memory_service,
             )
             from app.services.research_event_service import research_event_service
-            from app.services.scaffold_round_memory_service import scaffold_round_memory_service
+            from app.services.scaffold_followup_service import is_scaffold_sender, resolve_chat_quote
 
             experiment_version = (getattr(project, "experiment_version", None) or {}) if project else {}
             current_stage = experiment_version.get("current_stage")
@@ -1208,6 +1208,21 @@ async def handle_chat_op(sio, sid, data, user_id):
                     "resourceId": file_info["resource_id"],
                 }
             
+            sender = await User.get(user_id)
+            try:
+                quoted = await resolve_chat_quote(project_id, op_payload.get("replyTo"))
+            except Exception:
+                logger.warning("Could not resolve quoted message in project %s", project_id)
+                quoted = None
+            op_payload.pop("replyTo", None)
+            reply_fields = {}
+            if quoted:
+                quoted_id = str(quoted.id)
+                reply_fields["reply_to"] = quoted_id
+                if sender and sender.role == "student" and is_scaffold_sender(quoted):
+                    reply_fields["student_reply_to_ai"] = quoted_id
+                op_payload["replyTo"] = (quoted.metadata or {}).get("client_message_id") or quoted_id
+
             chat_log = ChatLog(
                 project_id=project_id,
                 user_id=user_id,
@@ -1223,6 +1238,7 @@ async def handle_chat_op(sio, sid, data, user_id):
                     **({"file_info": file_info} if file_info else {}),
                     **({"stage_id": current_stage} if current_stage else {}),
                     **({"experiment_version_id": experiment_version_id} if experiment_version_id else {}),
+                    **reply_fields,
                 } or None,
             )
             await chat_log.insert()
@@ -1241,7 +1257,6 @@ async def handle_chat_op(sio, sid, data, user_id):
                 logger.warning("Chat activity logging failed for %s: %s", room_id, activity_error)
             
             # Get sender info for richer broadcast
-            sender = await User.get(user_id)
             sender_actor_type = sender.role if sender and sender.role in {"student", "teacher"} else "student"
 
             if sender:
@@ -1305,28 +1320,18 @@ async def handle_chat_op(sio, sid, data, user_id):
             except Exception as research_error:  # noqa: BLE001
                 logger.warning("Chat research event logging failed for %s: %s", room_id, research_error)
 
-            if is_experimental_memory_enabled(experiment_version):
+            if sender and sender.role == "student" and not file_info and is_experimental_memory_enabled(experiment_version):
                 try:
-                    await scaffold_round_memory_service.record_followup_event(
+                    await learning_object_memory_service.record_from_student_chat(
+                        project=project,
                         project_id=project_id,
                         group_id=room_id,
                         stage_id=current_stage,
                         user_id=user_id,
-                        event_type="peer_image_send" if file_info else "peer_message_send",
-                        event_domain="dialogue",
-                        source_id=str(chat_log.id),
+                        chat_log_id=str(chat_log.id),
+                        content=content,
+                        experiment_version=experiment_version,
                     )
-                    if not file_info:
-                        await learning_object_memory_service.record_from_student_chat(
-                            project=project,
-                            project_id=project_id,
-                            group_id=room_id,
-                            stage_id=current_stage,
-                            user_id=user_id,
-                            chat_log_id=str(chat_log.id),
-                            content=content,
-                            experiment_version=experiment_version,
-                        )
                 except Exception as memory_error:  # noqa: BLE001
                     logger.warning("Learning memory update failed for %s: %s", room_id, memory_error)
 

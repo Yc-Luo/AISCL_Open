@@ -3,6 +3,7 @@
 from datetime import datetime
 from typing import List, Optional
 
+from beanie import PydanticObjectId
 from pydantic import BaseModel, Field
 
 
@@ -47,6 +48,7 @@ class ChatLogResponse(BaseModel):
 
     id: str
     client_message_id: Optional[str] = None
+    reply_to: Optional[str] = None
     project_id: str
     user_id: str
     username: str
@@ -71,6 +73,18 @@ class ChatLogListResponse(BaseModel):
 
     messages: List[ChatLogResponse]
     total: int
+
+
+class ScaffoldDocumentLinkRequest(BaseModel):
+    revision_id: PydanticObjectId
+
+
+class ScaffoldDocumentVersionResponse(BaseModel):
+    revision_id: str
+    document_title: str
+    version_number: int
+    saved_at: str
+    linked: bool
 
 
 class TeacherSupportMessageRequest(BaseModel):

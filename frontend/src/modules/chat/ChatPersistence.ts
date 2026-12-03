@@ -62,6 +62,7 @@ export interface ChatMessage {
         resource_id?: string;
     };
     reply_to?: string;
+    is_streaming?: boolean;
     is_recalled?: boolean;
 }
 
@@ -134,6 +135,7 @@ export class ChatPersistence {
                 resource_id: fileInfo.resourceId || fileInfo.resource_id,
             } : undefined,
             reply_to: op.data.replyTo,
+            is_streaming: op.data.isStreaming,
             is_recalled: op.data.isRecalled
         };
     }

@@ -26,4 +26,6 @@ class ChatLog(Document):
             [("user_id", 1)],
             [("created_at", 1)],
             [("project_id", 1), ("created_at", 1)],
+            [("project_id", 1), ("metadata.client_message_id", 1)],
+            [("project_id", 1), ("metadata.student_reply_to_ai", 1)],
         ]

@@ -12,6 +12,7 @@ from app.services.learning_object_memory_service import (
     learning_object_memory_service,
 )
 from app.services.memory_policy_config import get_memory_policy_config
+from app.services.scaffold_followup_service import confirmed_followups
 from app.services.scaffold_round_memory_service import scaffold_round_memory_service
 
 
@@ -73,11 +74,16 @@ class MemoryRetrievalService:
             stage_id=stage_id,
             limit=2,
         )
+        evidence = await confirmed_followups(
+            project_id, [item.output_message_id for item in scaffold_rounds if item.output_message_id],
+        )
+        scaffold_rounds = [item for item in scaffold_rounds if item.output_message_id in evidence]
         collaboration_optimization = await collaboration_optimization_service.build_prompt_context(
             project_id=project_id,
             group_id=group_id,
             stage_id=stage_id,
             experiment_version=experiment_version,
+            linked_document=any("document_revision" in kinds for kinds in evidence.values()),
         )
 
         read_memory_ids: list[str] = []
@@ -93,7 +99,7 @@ class MemoryRetrievalService:
             "learning_objects": learning_objects,
             "learning_object_context": learning_object_memory_service.format_for_prompt(learning_objects),
             "scaffold_rounds": scaffold_rounds,
-            "scaffold_round_context": scaffold_round_memory_service.format_for_prompt(scaffold_rounds),
+            "scaffold_round_context": scaffold_round_memory_service.format_for_prompt(scaffold_rounds, evidence),
             "collaboration_optimization": collaboration_optimization,
             "collaboration_optimization_context": collaboration_optimization.get("content", ""),
             "read_memory_ids": read_memory_ids,

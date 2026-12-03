@@ -263,6 +263,8 @@ async def test_participation_rechecks_snapshot_course_and_public_visibility(
         "content",
         "metadata.stage_id",
         "metadata.experiment_version_id",
+        "metadata.reply_to",
+        "metadata.student_reply_to_ai",
     }
 
     path = tmp_path / "participation.zip"
@@ -580,7 +582,7 @@ async def test_board_export_replays_confirmed_changes_and_keeps_observations_sep
         tables = {name: _csv(archive, f"groups/{case}/{name}.csv") for name in (
             "inquiry_checkpoints", "inquiry_objects", "inquiry_changes", "event_sequence", "inquiry_observations", "knowledge",
         )}
-        assert json.loads(archive.read("manifest.json"))["schema_version"] == 3
+        assert json.loads(archive.read("manifest.json"))["schema_version"] == 4
         assert [row["revision_id"] for row in tables["inquiry_checkpoints"]] == [f"inquiry:{opening}", f"inquiry:{closing}"]
         changes = tables["inquiry_changes"]
         assert [(row["object_id"], row["action"]) for row in changes] == [

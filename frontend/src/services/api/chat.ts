@@ -57,7 +57,28 @@ export interface TeacherHelpRequestListResponse {
   total: number
 }
 
+export interface ScaffoldDocumentVersion {
+  revision_id: string
+  document_title: string
+  version_number: number
+  saved_at: string
+  linked: boolean
+}
+
+function scaffoldVersionPath(projectId: string, messageId: string) {
+  return `/chat/projects/${encodeURIComponent(projectId)}/messages/${encodeURIComponent(messageId)}/document-revisions`
+}
+
 export const chatService = {
+  async getScaffoldDocumentVersions(projectId: string, messageId: string, signal: AbortSignal) {
+    const { data } = await api.get<ScaffoldDocumentVersion[]>(scaffoldVersionPath(projectId, messageId), { signal })
+    return data
+  },
+
+  async linkScaffoldDocumentVersion(projectId: string, messageId: string, revisionId: string) {
+    await api.post(scaffoldVersionPath(projectId, messageId), { revision_id: revisionId })
+  },
+
   async sendTeacherSupport(
     projectId: string,
     data: TeacherSupportMessageRequest

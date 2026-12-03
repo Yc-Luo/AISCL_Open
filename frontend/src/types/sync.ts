@@ -93,6 +93,7 @@ export interface ChatOperationData {
     content?: string;
     mentions?: string[];
     replyTo?: string;
+    isStreaming?: boolean;
     reaction?: string;
     fileInfo?: {
         name: string;

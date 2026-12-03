@@ -111,6 +111,7 @@ async def create_document_version(document: Document, user_id: str) -> None:
         content_state=document.content_state,
         version_number=next_version_number,
         created_by=user_id,
+        scope=document_scope(document),
     ).insert()
 
 

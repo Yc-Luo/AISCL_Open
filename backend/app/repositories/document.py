@@ -48,6 +48,7 @@ class DocumentVersion(BeanieDocument):
     content_state: bytes  # Y.js ProseMirror state snapshot
     version_number: int = Field(..., index=True)
     created_by: str = Field(..., index=True)
+    scope: Optional[str] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
     class Settings:

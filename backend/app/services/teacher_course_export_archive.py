@@ -15,6 +15,7 @@ from bson import ObjectId
 from bs4 import BeautifulSoup
 
 from app.core.datetime_utils import CHINA_TZ, ensure_aware_utc, utc_isoformat
+from app.services.scaffold_followup_service import PUBLIC_SCAFFOLD
 from app.core.db.mongodb import mongodb
 from app.core.schemas.learning_design import DEFAULT_STAGE_NAMES
 from app.core.schemas.research_events import AI_RETRIEVAL_EVENTS, LEARNER_WEB_EVENTS, WEB_FALLBACK_STATUSES
@@ -78,13 +79,14 @@ GROUP_TABLES = {
         "stage_summary",
         "document_update_operations",
         "learning_design_applications",
+        "scaffold_followups",
         *INQUIRY_TABLE_SCHEMAS,
     ),
 }
 SCHEMAS = {
     "groups": "case_id project_id group_code group_name group_condition ai_scaffold_mode process_scaffold_mode template_key learning_design_revision learning_design_effective_at",
     "members": "case_id actor_id role display_name",
-    "discussion": "case_id object_id actor_id actor_type occurred_at stage_id stage_label_zh experiment_version_id message_type event_type content",
+    "discussion": "case_id object_id actor_id actor_type occurred_at stage_id stage_label_zh experiment_version_id message_type event_type reply_to_object_id content",
     "documents": "case_id object_id actor_id occurred_at title text html reference_only",
     "document_versions": "case_id object_id document_id actor_id occurred_at version_number",
     "knowledge": "case_id object_id actor_id occurred_at stage_id stage_label_zh item_type title content source_id source_url",
@@ -95,6 +97,7 @@ SCHEMAS = {
     "event_sequence": "case_id sequence_index event_id event_source event_domain event_type actor_id actor_type occurred_at stage_id stage_label_zh experiment_version_id object_id search_id source_id result_rank result_count query_length revision_id snapshot_version change_index web_fallback_status",
     "document_update_operations": "case_id operation_id object_id actor_id occurred_at operation_type payload_size",
     "learning_design_applications": "case_id design_revision previous_revision actor_id occurred_at source opening_context",
+    "scaffold_followups": "case_id ai_message_id relation followup_message_id document_id document_version_id version_number revision_saved_at actor_id occurred_at stage_id",
     "stage_summary": "case_id stage_id stage_label_zh events public_messages unique_student_actors",
     "group_counts": "case_id student_count " + " ".join(COUNTS.values()),
     "student_counts": "case_id actor_id display_name " + " ".join(COUNTS.values()),
@@ -233,7 +236,8 @@ async def _discussion(scope, case, actor, actor_type, bounds, stage_id):
             # Group chat and private tutors share the chat_attachment resource type.
             "message_type": {"$in": ["text", "ai"]},
         },
-        "user_id created_at message_type content metadata.stage_id metadata.experiment_version_id",
+        "user_id created_at message_type content metadata.stage_id metadata.experiment_version_id "
+        "metadata.reply_to metadata.student_reply_to_ai",
     )
     discussion = []
     for item in rows:
@@ -252,9 +256,75 @@ async def _discussion(scope, case, actor, actor_type, bounds, stage_id):
                 else ("public_ai_message" if is_ai else "public_group_message"),
                 "message_type": item["message_type"],
                 "content": item.get("content"),
+                "reply_to_object_id": _id("chat", metadata["reply_to"]) if ObjectId.is_valid(metadata.get("reply_to")) else None,
+                "_student_reply_to_ai": metadata.get("student_reply_to_ai"),
             }
         )
     return discussion
+
+
+async def _scaffold_followups(tables, project_id, case, actor, bounds, stage_id, shared_ids):
+    quoted = []
+    parent_ids = []
+    for row in tables["discussion"]:
+        reply_to = row.pop("_student_reply_to_ai", None)
+        if ObjectId.is_valid(reply_to) and row.get("reply_to_object_id") == _id("chat", reply_to):
+            parent_ids.append(reply_to)
+            quoted.append((row, reply_to))
+    if parent_ids:
+        parents = await _find(
+            ChatLog, {"project_id": project_id, "_id": {"$in": _object_ids(parent_ids)}, **PUBLIC_SCAFFOLD}, "_id",
+        )
+        visible_ids = {str(row["_id"]) for row in parents}
+        tables["scaffold_followups"].extend({
+            "case_id": case, "ai_message_id": _id("chat", parent), "relation": "quoted_reply",
+            "followup_message_id": row["object_id"], "actor_id": row["actor_id"],
+            "occurred_at": row["occurred_at"], "stage_id": row["stage_id"],
+        } for row, parent in quoted if parent in visible_ids)
+
+    if not shared_ids:
+        return
+    sources = await _find(
+        ChatLog, {"project_id": project_id, **PUBLIC_SCAFFOLD,
+                  "metadata.document_revision_links": {"$type": "array"}},
+        "created_at metadata.document_revision_links",
+    )
+    candidates = []
+    shared = set(shared_ids)
+    for source in sources:
+        for link in (source.get("metadata") or {}).get("document_revision_links") or []:
+            stage = _stage(link.get("stage_id"))
+            timestamp = link.get("linked_at")
+            if not isinstance(timestamp, datetime) or (stage_id and stage != stage_id) or link.get("document_id") not in shared:
+                continue
+            timestamp = ensure_aware_utc(timestamp)
+            if ("$gte" in bounds and timestamp < bounds["$gte"]) or ("$lt" in bounds and timestamp >= bounds["$lt"]):
+                continue
+            candidates.append((source, link, stage, timestamp))
+    revision_ids = _object_ids(link.get("revision_id") for _, link, _, _ in candidates)
+    if not revision_ids:
+        return
+    versions = await _find(
+        DocumentVersion, {"_id": {"$in": revision_ids}, "document_id": {"$in": shared_ids}, "scope": "shared"},
+        "document_id created_at created_by version_number",
+    )
+    by_id = {str(row["_id"]): row for row in versions}
+    linked_docs = set()
+    for source, link, stage, timestamp in candidates:
+        version = by_id.get(link.get("revision_id"))
+        if (not version or version["document_id"] != link["document_id"]
+                or version["created_by"] != link.get("student_id")
+                or ensure_aware_utc(version["created_at"]) <= ensure_aware_utc(source["created_at"])):
+            continue
+        doc_id = _id("document", version["document_id"])
+        linked_docs.add(doc_id)
+        tables["scaffold_followups"].append({
+            "case_id": case, "ai_message_id": _id("chat", source["_id"]), "relation": "linked_document_revision",
+            "document_id": doc_id, "document_version_id": _id("version", version["_id"]),
+            "version_number": version["version_number"], "revision_saved_at": version["created_at"],
+            "actor_id": actor(version["created_by"]), "occurred_at": timestamp, "stage_id": stage,
+        })
+    _reference_documents(tables, case, linked_docs)
 
 
 async def _documents(tables, scope, case, actor, bounds, profile):
@@ -918,6 +988,7 @@ async def collect_teacher_export(
                 prefix,
             )
         if profile == "research":
+            await _scaffold_followups(tables, project_id, case, actor, bounds, selected_stage, shared_ids)
             tables["learning_design_applications"] = _design_applications(version, case, actor, bounds)
             board_objects = await collect_inquiry_evidence(
                 tables, project_id, case, actor, bounds, _staged("stage_id", selected_stage),
@@ -1051,7 +1122,7 @@ def write_teacher_export(
             _write_csv(archive, "course/resources.csv", "resources", rows)
             _write_csv(archive, "file_errors.csv", "file_errors", errors)
         manifest = {
-            "schema_version": 3 if profile == "research" else 2,
+            "schema_version": 4 if profile == "research" else 3 if profile == "participation" else 2,
             "profile": profile,
             "course_id": data["course_id"],
             "course_name": course.name,
@@ -1088,6 +1159,14 @@ def write_teacher_export(
             "not anonymization of public contributions. Counts cover exported records, not all platform activity.",
         }
         if profile == "research":
+            manifest["scaffold_followups"] = (
+                "Quoted replies link the student's public chat to the specific public AI message. "
+                "Document links are student declarations tied to a saved shared document version; "
+                "occurred_at is when the relationship was recorded, revision_saved_at is the document checkpoint time. "
+                "Chat IDs join discussion.object_id (and event_sequence.event_id) within the same case. "
+                "Date or stage filters can omit referenced messages. Neither link implies adoption or causation. "
+                "Temporal adjacency is available in event_sequence but not exported as a link."
+            )
             manifest["learning_design"] = (
                 "groups.csv shows the currently applied design and its last recorded activation, "
                 "not a reconstruction at the end of the date filter. An empty time means no recorded activation. "

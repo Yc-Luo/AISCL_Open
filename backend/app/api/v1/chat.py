@@ -17,6 +17,8 @@ from app.repositories.user import User
 from app.core.schemas.chat import (
     ChatLogListResponse,
     ChatLogResponse,
+    ScaffoldDocumentLinkRequest,
+    ScaffoldDocumentVersionResponse,
     TeacherHelpRequestCreate,
     TeacherHelpRequestListResponse,
     TeacherHelpReplyCreate,
@@ -27,6 +29,9 @@ from app.core.schemas.chat import (
 )
 from app.services.activity_service import activity_service
 from app.services.research_event_service import research_event_service
+from app.services.scaffold_followup_service import (
+    PUBLIC_CHAT, is_scaffold_sender, link_document_version, linkable_document_versions, resolve_chat_quote,
+)
 from app.websocket.socketio_server import sio
 
 router = APIRouter(prefix="/chat", tags=["chat"])
@@ -76,6 +81,7 @@ def build_chat_response(message: ChatLog, users: dict[str, User]) -> ChatLogResp
         message_type=message.message_type,
         mentions=message.mentions,
         client_message_id=metadata.get("client_message_id"),
+        reply_to=metadata.get("reply_to"),
         ai_meta=metadata.get("ai_meta"),
         teacher_support=(
             {
@@ -148,6 +154,52 @@ class ChatCursorListResponse(ChatLogListResponse):
     next_cursor: str | None
 
 
+async def _student_scaffold(project_id: str, message_id: str, user: User) -> tuple[Project, ChatLog]:
+    project = await Project.get(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="找不到小组。")
+    if user.role != "student" or not await check_project_member_permission(user, project):
+        raise HTTPException(status_code=403, detail="仅当前小组的学生可关联保存版本。")
+    if project.is_archived:
+        raise HTTPException(status_code=409, detail="小组已归档。")
+    message = await resolve_chat_quote(project_id, message_id)
+    if not message or not is_scaffold_sender(message):
+        raise HTTPException(status_code=404, detail="找不到可关联的小组 AI 消息。")
+    return project, message
+
+
+@router.get("/projects/{project_id}/messages/{message_id}/document-revisions",
+            response_model=list[ScaffoldDocumentVersionResponse])
+async def get_scaffold_document_versions(
+    project_id: str, message_id: str, current_user: User = Depends(get_current_user),
+) -> list[ScaffoldDocumentVersionResponse]:
+    _, message = await _student_scaffold(project_id, message_id, current_user)
+    linked = {entry["revision_id"] for entry in (message.metadata or {}).get("document_revision_links", [])}
+    return [
+        ScaffoldDocumentVersionResponse(
+            revision_id=str(row["_id"]), document_title=row["document_title"], version_number=row["version_number"],
+            saved_at=utc_isoformat(row["created_at"]), linked=str(row["_id"]) in linked,
+        )
+        for row in await linkable_document_versions(message, str(current_user.id))
+    ]
+
+
+@router.post("/projects/{project_id}/messages/{message_id}/document-revisions")
+async def link_scaffold_document_version(
+    project_id: str, message_id: str, body: ScaffoldDocumentLinkRequest,
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    project, message = await _student_scaffold(project_id, message_id, current_user)
+    versions = await linkable_document_versions(message, str(current_user.id), body.revision_id)
+    if not versions:
+        raise HTTPException(status_code=404, detail="找不到可关联的共享文档版本。")
+    if not await link_document_version(
+        message, versions[0], str(current_user.id), (project.experiment_version or {}).get("current_stage"),
+    ):
+        raise HTTPException(status_code=409, detail="AI 消息状态已变化，请刷新后重试。")
+    return {"linked": True}
+
+
 @router.get(
     "/projects/{project_id}/messages",
     response_model=ChatCursorListResponse | ChatLogListResponse,
@@ -178,8 +230,7 @@ async def get_chat_messages(
     # Build query
     query = {
         "project_id": project_id,
-        "metadata.teacher_help_request": {"$ne": True},
-        "metadata.teacher_private_reply": {"$ne": True},
+        **PUBLIC_CHAT,
     }
     if message_type:
         query["message_type"] = message_type

@@ -1,23 +1,24 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChatMessage } from '../../../../modules/chat/ChatPersistence'
 import ChatPanel from './ChatPanel'
 
-const { get, sync, getProject } = vi.hoisted(() => ({
+const { get, post, sync, getProject } = vi.hoisted(() => ({
   get: vi.fn(),
+  post: vi.fn(),
   sync: vi.fn(),
   getProject: vi.fn(),
 }))
 
-vi.mock('../../../../services/api/client', () => ({ default: { get } }))
+vi.mock('../../../../services/api/client', () => ({ default: { get, post } }))
 vi.mock('../../../../hooks/chat/useChatSync', () => ({ useChatSync: sync }))
 vi.mock('../../../../services/api/project', () => ({ projectService: { getProject } }))
 vi.mock('../../../../services/api/user', () => ({ userService: {} }))
 vi.mock('../../../../services/api/storage', () => ({ storageService: {} }))
 vi.mock('../../../../services/sync/SyncService', () => ({ syncService: { on: vi.fn(), off: vi.fn() } }))
 vi.mock('../../../../services/tracking/TrackingService', () => ({ trackingService: {} }))
-vi.mock('../../../../stores/authStore', () => ({ useAuthStore: () => ({ user: { id: 'me', username: 'Me' } }) }))
+vi.mock('../../../../stores/authStore', () => ({ useAuthStore: () => ({ user: { id: 'me', username: 'Me', role: 'student' } }) }))
 vi.mock('../../../../stores/presenceStore', () => ({ usePresenceStore: () => true }))
 vi.mock('../../../../stores/contextStore', () => ({ useContextStore: () => undefined }))
 vi.mock('../ai/AIResponseRenderer', () => ({ default: () => null }))
@@ -41,6 +42,7 @@ const rowKeys = (container: HTMLElement) => rows(container).map(row => row.datas
 
 beforeEach(() => {
   get.mockReset()
+  post.mockReset()
   sync.mockReset().mockReturnValue({ messages: [], connected: true })
   getProject.mockResolvedValue({ members: [] })
   Object.defineProperty(HTMLElement.prototype, 'scrollTo', { configurable: true, value: vi.fn() })
@@ -51,6 +53,31 @@ afterEach(() => {
 })
 
 describe('project chat history', () => {
+  it('restores a quoted AI reply from history and links only the selected saved version', async () => {
+    const ai = { ...saved('01', 'live-ai'), user_id: 'ai_assistant', username: 'AISCL智能助手', content: '先核对来源。' }
+    const reply = { ...saved('02'), reply_to: '01', content: '我会检查原文。' }
+    get.mockResolvedValueOnce(page([ai, reply], null))
+      .mockResolvedValueOnce({ data: [
+        { revision_id: 'own-save', document_title: '小组草稿', version_number: 3, saved_at: created_at, linked: false },
+        { revision_id: 'prior-link', document_title: '已关联草稿', version_number: 1, saved_at: created_at, linked: true },
+      ] })
+    post.mockResolvedValueOnce({ data: { linked: true } })
+    const { container, findByRole, findByText } = render(<ChatPanel projectId="a" />)
+    const link = await findByRole('button', { name: '关联共享文档版本' })
+    expect(rows(container)[1].textContent).toContain('先核对来源。')
+    fireEvent.click(link)
+    const dialog = within(await findByRole('dialog', { name: '关联共享文档版本' }))
+    const select = await dialog.findByRole('combobox', { name: '保存版本' })
+    expect(dialog.getByText('已关联草稿 · 版本 1')).toBeTruthy()
+    expect(dialog.queryByRole('option', { name: /已关联草稿/ })).toBeNull()
+    expect(get.mock.calls[1][0]).toBe('/chat/projects/a/messages/live-ai/document-revisions')
+    fireEvent.change(select, { target: { value: 'own-save' } })
+    fireEvent.click(dialog.getByRole('button', { name: '确认关联' }))
+    await findByText('已关联共享文档版本。')
+    expect(post).toHaveBeenCalledOnce()
+    expect(post).toHaveBeenCalledWith('/chat/projects/a/messages/live-ai/document-revisions', { revision_id: 'own-save' })
+  })
+
   it('loads one older page at a time, keeps the visible row fixed, and merges realtime overlap', async () => {
     const older = pendingPage()
     get.mockResolvedValueOnce(page([saved('03', 'live-3'), saved('02')], 'before-02'))
