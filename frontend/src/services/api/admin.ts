@@ -83,6 +83,44 @@ export interface CandidateLLMModelConfig {
     api_key?: string
 }
 
+export interface LLMConfigTestRequest {
+    provider: string
+    base_url: string
+    model: string
+    api_key: string
+    api_key_pool: string
+}
+
+export interface EmbeddingConfigTestRequest {
+    provider: string
+    base_url: string
+    model: string
+    api_key: string
+    embedding_type: string
+    group_id: string
+    dimensions: number | null
+}
+
+export interface WebSearchConfigTestRequest {
+    provider: string
+    base_url: string
+    api_key: string
+    enabled: boolean
+    learner_enabled: boolean
+    max_results: number
+}
+
+export interface DocumentParseConfigTestRequest {
+    provider: string
+    base_url: string
+    api_token: string
+    model_version: string
+    language: string
+    enable_table: boolean
+    enable_formula: boolean
+    is_ocr: boolean
+}
+
 export interface ActivityLog {
     id: string
     project_id: string
@@ -248,8 +286,8 @@ export const adminService = {
         return response.data
     },
 
-    testLLMConfig: async (): Promise<ModelConfigTestResult> => {
-        const response = await api.post(API_ENDPOINTS.ADMIN.TEST_LLM_CONFIG)
+    testLLMConfig: async (draft: LLMConfigTestRequest): Promise<ModelConfigTestResult> => {
+        const response = await api.post<ModelConfigTestResult>(API_ENDPOINTS.ADMIN.TEST_LLM_CONFIG, draft)
         return response.data
     },
 
@@ -258,18 +296,18 @@ export const adminService = {
         return response.data
     },
 
-    testEmbeddingConfig: async (): Promise<ModelConfigTestResult> => {
-        const response = await api.post(API_ENDPOINTS.ADMIN.TEST_EMBEDDING_CONFIG)
+    testEmbeddingConfig: async (draft: EmbeddingConfigTestRequest): Promise<ModelConfigTestResult> => {
+        const response = await api.post<ModelConfigTestResult>(API_ENDPOINTS.ADMIN.TEST_EMBEDDING_CONFIG, draft)
         return response.data
     },
 
-    testWebSearchConfig: async (): Promise<ModelConfigTestResult> => {
-        const response = await api.post(API_ENDPOINTS.ADMIN.TEST_WEB_SEARCH_CONFIG)
+    testWebSearchConfig: async (draft: WebSearchConfigTestRequest): Promise<ModelConfigTestResult> => {
+        const response = await api.post<ModelConfigTestResult>(API_ENDPOINTS.ADMIN.TEST_WEB_SEARCH_CONFIG, draft)
         return response.data
     },
 
-    testDocumentParseConfig: async (): Promise<ModelConfigTestResult> => {
-        const response = await api.post(API_ENDPOINTS.ADMIN.TEST_DOCUMENT_PARSE_CONFIG)
+    testDocumentParseConfig: async (draft: DocumentParseConfigTestRequest): Promise<ModelConfigTestResult> => {
+        const response = await api.post<ModelConfigTestResult>(API_ENDPOINTS.ADMIN.TEST_DOCUMENT_PARSE_CONFIG, draft)
         return response.data
     },
 

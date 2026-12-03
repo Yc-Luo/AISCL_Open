@@ -2,22 +2,21 @@
 
 import json
 from datetime import datetime, timedelta
-from time import perf_counter
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from langchain_community.llms import Ollama
-from langchain_openai import ChatOpenAI
-from pydantic import BaseModel, Field
 
 from app.api.v1.auth import get_current_user
-from app.core.config import settings
 from app.core.datetime_utils import utc_isoformat
-from app.core.llm_config import _normalize_provider
 from app.repositories.system_config import SystemConfig
 from app.repositories.system_log import SystemLog
 from app.repositories.user import User
 from app.core.schemas.admin import (
+    DialogueProbeDraft,
+    DocumentParseProbeDraft,
+    EmbeddingProbeDraft,
+    LLMModelTestRequest,
+    WebSearchProbeDraft,
     SystemConfigResponse,
     SystemConfigUpdateRequest,
     SystemLogListResponse,
@@ -37,10 +36,7 @@ from app.repositories.project import Project
 from app.repositories.resource import Resource
 from app.repositories.activity_log import ActivityLog
 from app.services.auth_service import get_password_hash
-from app.core.llm_config import get_llm
-from app.core.llm_runtime import guarded_ainvoke
-from app.services.embedding_service import embedding_service
-from app.services.web_search_service import web_search_service
+from app.services import admin_config_probe
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -71,15 +67,6 @@ ALLOWED_LLM_ROLE_KEYS = {
 }
 
 
-class LLMModelTestRequest(BaseModel):
-    """Candidate model config used before saving a model-pool entry."""
-
-    id: str = Field(..., min_length=1)
-    provider: str = Field(default="openai_compatible")
-    base_url: Optional[str] = None
-    api_key: Optional[str] = None
-
-
 async def _require_admin(current_user: User) -> None:
     """Guard endpoints that must only be available to system administrators."""
     if current_user.role != "admin":
@@ -87,16 +74,6 @@ async def _require_admin(current_user: User) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin only",
         )
-
-
-def _safe_config_summary(configs: Dict[str, Optional[str]], prefix: str) -> Dict[str, Any]:
-    """Return non-secret config fields for test responses."""
-    return {
-        "provider": configs.get(f"{prefix}_provider"),
-        "base_url": configs.get(f"{prefix}_base_url"),
-        "model": configs.get(f"{prefix}_model"),
-        "has_key": bool(configs.get(f"{prefix}_key")),
-    }
 
 
 def _is_secret_config_key(key: str) -> bool:
@@ -283,16 +260,6 @@ def _validate_system_config_value(key: str, value: str) -> None:
         _validate_positive_int_config(key, value, minimum=5, maximum=120)
 
 
-async def _get_config_map(keys: List[str]) -> Dict[str, Optional[str]]:
-    """Read selected system config values."""
-    result: Dict[str, Optional[str]] = {}
-    for key in keys:
-        config = await SystemConfig.find_one(SystemConfig.key == key)
-        value = config.value if config else None
-        result[key] = value.strip() if isinstance(value, str) else value
-    return result
-
-
 @router.get("/system-configs", response_model=List[SystemConfigResponse])
 async def get_system_configs(
     current_user: User = Depends(get_current_user),
@@ -369,36 +336,12 @@ async def update_system_config(
 
 @router.post("/system-configs/test-llm")
 async def test_llm_config(
+    draft: DialogueProbeDraft | None = None,
     current_user: User = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Test the currently active dialogue LLM configuration without exposing secrets."""
+    """Probe a dialogue draft or the saved connection without applying changes."""
     await _require_admin(current_user)
-
-    configs = await _get_config_map(["llm_provider", "llm_base_url", "llm_model", "llm_key"])
-    started_at = perf_counter()
-
-    try:
-        llm = await get_llm(temperature=0)
-        response = await guarded_ainvoke(llm, "请只回复：AISCL_OK")
-        elapsed_ms = round((perf_counter() - started_at) * 1000)
-        content = response.content if hasattr(response, "content") else str(response)
-
-        return {
-            "success": True,
-            "service": "llm",
-            "latency_ms": elapsed_ms,
-            "response_preview": content[:120],
-            "config": _safe_config_summary(configs, "llm"),
-        }
-    except Exception as exc:
-        elapsed_ms = round((perf_counter() - started_at) * 1000)
-        return {
-            "success": False,
-            "service": "llm",
-            "latency_ms": elapsed_ms,
-            "error": str(exc),
-            "config": _safe_config_summary(configs, "llm"),
-        }
+    return await admin_config_probe.run_probe("llm", admin_config_probe.probe_dialogue(draft))
 
 
 @router.post("/system-configs/test-llm-model")
@@ -408,176 +351,37 @@ async def test_llm_model_config(
 ) -> Dict[str, Any]:
     """Test a candidate model-pool entry before it is persisted."""
     await _require_admin(current_user)
-
-    provider = _normalize_provider(request.provider)
-    model_id = request.id.strip()
-    base_url = (request.base_url or "").strip()
-    api_key = (request.api_key or "").strip()
-    started_at = perf_counter()
-    config_summary = {
-        "provider": provider,
-        "base_url": base_url or None,
-        "model": model_id,
-        "has_key": bool(api_key),
-    }
-
-    try:
-        if provider == "ollama":
-            llm = Ollama(
-                model=model_id,
-                base_url=base_url or settings.OLLAMA_BASE_URL,
-                temperature=0,
-            )
-        elif provider in {"openai", "openai_compatible", "deepseek", "deepseek-chat"}:
-            if not api_key:
-                raise ValueError("API Key is required for this provider")
-            if provider in {"openai_compatible", "deepseek", "deepseek-chat"} and not base_url:
-                raise ValueError("Base URL is required for this provider")
-            llm = ChatOpenAI(
-                model=model_id,
-                temperature=0,
-                openai_api_key=api_key,
-                openai_api_base=base_url or None,
-                max_tokens=min(settings.LLM_MAX_OUTPUT_TOKENS, 256),
-                timeout=settings.LLM_REQUEST_TIMEOUT_SECONDS,
-                max_retries=1,
-            )
-        else:
-            raise ValueError(f"Unsupported AI provider: {provider}")
-
-        response = await guarded_ainvoke(llm, "请只回复：AISCL_OK")
-        elapsed_ms = round((perf_counter() - started_at) * 1000)
-        content = response.content if hasattr(response, "content") else str(response)
-        return {
-            "success": True,
-            "service": "llm",
-            "latency_ms": elapsed_ms,
-            "response_preview": content[:120],
-            "config": config_summary,
-        }
-    except Exception as exc:
-        elapsed_ms = round((perf_counter() - started_at) * 1000)
-        return {
-            "success": False,
-            "service": "llm",
-            "latency_ms": elapsed_ms,
-            "error": str(exc),
-            "config": config_summary,
-        }
+    return await admin_config_probe.run_probe("llm", admin_config_probe.probe_pool_entry(request))
 
 
 @router.post("/system-configs/test-embedding")
 async def test_embedding_config(
+    draft: EmbeddingProbeDraft | None = None,
     current_user: User = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Test the currently active embedding configuration without exposing secrets."""
+    """Probe a candidate vector connection without writing it to the runtime."""
     await _require_admin(current_user)
-
-    configs = await _get_config_map(
-        [
-            "embedding_provider",
-            "embedding_base_url",
-            "embedding_model",
-            "embedding_key",
-            "embedding_dimensions",
-        ]
-    )
-    started_at = perf_counter()
-
-    try:
-        vector = await embedding_service.embed_text(
-            "AISCL embedding connectivity test",
-            purpose="query",
-        )
-        elapsed_ms = round((perf_counter() - started_at) * 1000)
-        if not vector:
-            return {
-                "success": False,
-                "service": "embedding",
-                "latency_ms": elapsed_ms,
-                "error": "未返回向量。请检查 RAG_VECTOR_ENABLED、API Key、Base URL、模型 ID 和向量维度配置。",
-                "config": {
-                    **_safe_config_summary(configs, "embedding"),
-                    "configured_dimensions": configs.get("embedding_dimensions"),
-                },
-            }
-
-        return {
-            "success": True,
-            "service": "embedding",
-            "latency_ms": elapsed_ms,
-            "vector_dimensions": len(vector),
-            "config": {
-                **_safe_config_summary(configs, "embedding"),
-                "configured_dimensions": configs.get("embedding_dimensions"),
-            },
-        }
-    except Exception as exc:
-        elapsed_ms = round((perf_counter() - started_at) * 1000)
-        return {
-            "success": False,
-            "service": "embedding",
-            "latency_ms": elapsed_ms,
-            "error": str(exc),
-            "config": {
-                **_safe_config_summary(configs, "embedding"),
-                "configured_dimensions": configs.get("embedding_dimensions"),
-            },
-        }
+    return await admin_config_probe.run_probe("embedding", admin_config_probe.probe_embedding(draft))
 
 
 @router.post("/system-configs/test-web-search")
 async def test_web_search_config(
+    draft: WebSearchProbeDraft | None = None,
     current_user: User = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Test the optional web-search fallback without exposing secrets."""
+    """Probe web search without enabling either platform search switch."""
     await _require_admin(current_user)
-    started_at = perf_counter()
-    try:
-        result = await web_search_service.test_search()
-        elapsed_ms = round((perf_counter() - started_at) * 1000)
-        return {
-            **result,
-            "latency_ms": elapsed_ms,
-        }
-    except Exception as exc:  # noqa: BLE001
-        elapsed_ms = round((perf_counter() - started_at) * 1000)
-        config = await web_search_service.get_config()
-        return {
-            "success": False,
-            "service": "web_search",
-            "latency_ms": elapsed_ms,
-            "error": str(exc),
-            "config": web_search_service.safe_summary(config),
-        }
+    return await admin_config_probe.run_probe("web_search", admin_config_probe.probe_web_search(draft))
 
 
 @router.post("/system-configs/test-document-parse")
 async def test_document_parse_config(
+    draft: DocumentParseProbeDraft | None = None,
     current_user: User = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Test the optional MinerU document parser without exposing secrets."""
+    """Probe MinerU connectivity without saving the connection or uploading a document."""
     await _require_admin(current_user)
-    from app.services.document_parse_service import document_parse_service
-
-    started_at = perf_counter()
-    try:
-        result = await document_parse_service.test_mineru_config()
-        elapsed_ms = round((perf_counter() - started_at) * 1000)
-        return {
-            **result,
-            "latency_ms": elapsed_ms,
-        }
-    except Exception as exc:  # noqa: BLE001
-        elapsed_ms = round((perf_counter() - started_at) * 1000)
-        config = await document_parse_service.get_mineru_config()
-        return {
-            "success": False,
-            "service": "document_parse",
-            "latency_ms": elapsed_ms,
-            "error": str(exc),
-            "config": document_parse_service.safe_summary(config),
-        }
+    return await admin_config_probe.run_probe("document_parse", admin_config_probe.probe_document_parse(draft))
 
 
 @router.get("/system-logs", response_model=SystemLogListResponse)

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import {
     Settings,
     Key,
@@ -136,6 +136,19 @@ const DEFAULT_CONFIG_VALUES = {
 
 type ConfigValues = typeof DEFAULT_CONFIG_VALUES
 
+type ProbeService = ModelConfigTestResult['service']
+
+const PROBE_FIELDS: Record<ProbeService, readonly (keyof ConfigValues)[]> = {
+    llm: ['llmProvider', 'llmBaseUrl', 'llmModel', 'llmKey', 'llmKeyPool'],
+    embedding: ['embeddingProvider', 'embeddingBaseUrl', 'embeddingModel', 'embeddingKey', 'embeddingType', 'embeddingGroupId', 'embeddingDimensions'],
+    web_search: ['webSearchProvider', 'webSearchBaseUrl', 'webSearchKey', 'webSearchEnabled', 'webSearchLearnerEnabled', 'webSearchMaxResults'],
+    document_parse: ['documentParseProvider', 'mineruBaseUrl', 'mineruApiToken', 'mineruModelVersion', 'mineruLanguage', 'mineruEnableTable', 'mineruEnableFormula', 'mineruIsOcr'],
+}
+
+const PROBE_SERVICES = Object.keys(PROBE_FIELDS) as ProbeService[]
+
+const asConfigBoolean = (value: string) => /^(1|true|yes|on|enabled)$/i.test(value.trim())
+
 const getErrorMessage = (error: unknown, fallback: string) => {
     const possible = error as { response?: { data?: { detail?: string } }; message?: string }
     return possible.response?.data?.detail || possible.message || fallback
@@ -149,15 +162,12 @@ export default function SystemConfig() {
     const [isSavingWebSearch, setIsSavingWebSearch] = useState(false)
     const [isSavingDocumentParse, setIsSavingDocumentParse] = useState(false)
     const [isSavingCollaborationOptimization, setIsSavingCollaborationOptimization] = useState(false)
-    const [isTestingLLM, setIsTestingLLM] = useState(false)
-    const [isTestingEmbedding, setIsTestingEmbedding] = useState(false)
-    const [isTestingWebSearch, setIsTestingWebSearch] = useState(false)
-    const [isTestingDocumentParse, setIsTestingDocumentParse] = useState(false)
+    const [pendingProbes, setPendingProbes] = useState<Partial<Record<ProbeService, boolean>>>({})
+    const [probeResults, setProbeResults] = useState<Partial<Record<ProbeService, ModelConfigTestResult>>>({})
+    const probeRevisions = useRef({ llm: 0, embedding: 0, web_search: 0, document_parse: 0 })
+    const { llm: isTestingLLM, embedding: isTestingEmbedding, web_search: isTestingWebSearch, document_parse: isTestingDocumentParse } = pendingProbes
+    const isTestingAnyConfig = PROBE_SERVICES.some(service => pendingProbes[service])
     const [isTestingTempModel, setIsTestingTempModel] = useState(false)
-    const [llmTestResult, setLlmTestResult] = useState<ModelConfigTestResult | null>(null)
-    const [embeddingTestResult, setEmbeddingTestResult] = useState<ModelConfigTestResult | null>(null)
-    const [webSearchTestResult, setWebSearchTestResult] = useState<ModelConfigTestResult | null>(null)
-    const [documentParseTestResult, setDocumentParseTestResult] = useState<ModelConfigTestResult | null>(null)
     const [tempModelTestResult, setTempModelTestResult] = useState<ModelConfigTestResult | null>(null)
 
     // Mapping keys to local state for easier UI handling
@@ -188,6 +198,8 @@ export default function SystemConfig() {
     })
 
     const fetchConfigs = useCallback(async () => {
+        PROBE_SERVICES.forEach(service => { probeRevisions.current[service] += 1 })
+        setProbeResults({})
         try {
             setIsLoading(true)
             const data = await adminService.getConfigs()
@@ -258,6 +270,11 @@ export default function SystemConfig() {
     }, [fetchConfigs])
 
     const handleChange = <K extends keyof ConfigValues>(field: K, value: ConfigValues[K]) => {
+        const service = PROBE_SERVICES.find(service => PROBE_FIELDS[service].includes(field))
+        if (service && value !== configValues[field]) {
+            probeRevisions.current[service] += 1
+            setProbeResults(previous => ({ ...previous, [service]: undefined }))
+        }
         setConfigValues(prev => ({ ...prev, [field]: value }))
     }
 
@@ -377,10 +394,10 @@ export default function SystemConfig() {
         return `测试失败：${result.error || '未知错误'}`
     }
 
-    const renderTestResult = (result: ModelConfigTestResult | null) => {
+    const renderTestResult = (result: ModelConfigTestResult | null | undefined, dryRun = true) => {
         if (!result) return null
         return (
-            <div className={`rounded-xl border p-3 text-xs leading-relaxed ${result.success
+            <div role="status" className={`rounded-xl border p-3 text-xs leading-relaxed ${result.success
                 ? 'border-emerald-100 bg-emerald-50 text-emerald-800'
                 : 'border-rose-100 bg-rose-50 text-rose-800'
                 }`}>
@@ -393,122 +410,66 @@ export default function SystemConfig() {
                     当前测试配置：provider={result.config?.provider || '-'}，model={result.config?.model || '-'}，base_url={result.config?.base_url || '-'}。
                     {result.config?.enabled !== undefined ? ` enabled=${result.config.enabled}` : ''}
                 </p>
+                {dryRun && <p className="mt-1">测试不修改已保存配置</p>}
             </div>
         )
     }
 
-    const handleTestLLM = async () => {
-        const validationError = validateRuntimeConfig()
-        if (validationError) {
-            setLlmTestResult({ success: false, service: 'llm', error: validationError })
-            return
-        }
+    const runProbe = async (service: ProbeService, probe: () => Promise<ModelConfigTestResult>) => {
+        const revision = probeRevisions.current[service]
+        setPendingProbes(previous => ({ ...previous, [service]: true }))
+        setProbeResults(previous => ({ ...previous, [service]: undefined }))
+        let result: ModelConfigTestResult
         try {
-            setIsTestingLLM(true)
-            setIsSavingLLM(true)
-            setLlmTestResult(null)
-            await Promise.all(buildLLMConfigUpdates())
-            const result = await adminService.testLLMConfig()
-            setLlmTestResult(result)
-        } catch (error: unknown) {
-            console.error('Failed to test LLM config:', error)
-            setLlmTestResult({
-                success: false,
-                service: 'llm',
-                error: getErrorMessage(error, '请求测试接口失败')
-            })
+            result = await probe()
+        } catch {
+            // Request errors can contain draft credentials in their config or response.
+            result = { success: false, service, error: '请求测试接口失败' }
         } finally {
-            setIsTestingLLM(false)
-            setIsSavingLLM(false)
+            setPendingProbes(previous => ({ ...previous, [service]: false }))
+        }
+        if (revision === probeRevisions.current[service]) {
+            setProbeResults(previous => ({ ...previous, [service]: result }))
         }
     }
 
-    const handleTestEmbedding = async () => {
-        try {
-            setIsTestingEmbedding(true)
-            setIsSavingEmbedding(true)
-            setEmbeddingTestResult(null)
-            await Promise.all([
-                adminService.updateConfig('embedding_provider', configValues.embeddingProvider, 'Embedding provider type for RAG and Wiki retrieval'),
-                adminService.updateConfig('embedding_key', configValues.embeddingKey, 'Embedding API Authorization Key'),
-                adminService.updateConfig('embedding_base_url', configValues.embeddingBaseUrl, 'Embedding API base URL'),
-                adminService.updateConfig('embedding_model', configValues.embeddingModel, 'Embedding model ID'),
-                adminService.updateConfig('embedding_type', configValues.embeddingType, 'Embedding request type or purpose'),
-                adminService.updateConfig('embedding_group_id', configValues.embeddingGroupId, 'MiniMax embedding group id'),
-                adminService.updateConfig('embedding_dimensions', configValues.embeddingDimensions, 'Embedding vector dimensions'),
-            ])
-            const result = await adminService.testEmbeddingConfig()
-            setEmbeddingTestResult(result)
-        } catch (error: unknown) {
-            console.error('Failed to test embedding config:', error)
-            setEmbeddingTestResult({
-                success: false,
-                service: 'embedding',
-                error: getErrorMessage(error, '请求测试接口失败')
-            })
-        } finally {
-            setIsTestingEmbedding(false)
-            setIsSavingEmbedding(false)
-        }
-    }
+    const handleTestLLM = () => runProbe('llm', () => adminService.testLLMConfig({
+        provider: configValues.llmProvider,
+        base_url: configValues.llmBaseUrl,
+        model: configValues.llmModel,
+        api_key: configValues.llmKey,
+        api_key_pool: configValues.llmKeyPool,
+    }))
 
-    const handleTestWebSearch = async () => {
-        try {
-            setIsTestingWebSearch(true)
-            setIsSavingWebSearch(true)
-            setWebSearchTestResult(null)
-            await Promise.all([
-                adminService.updateConfig('web_search_enabled', configValues.webSearchEnabled, 'Whether RAG may use web search fallback'),
-                adminService.updateConfig('web_search_learner_enabled', configValues.webSearchLearnerEnabled, 'Allow explicit learner web searches'),
-                adminService.updateConfig('web_search_provider', configValues.webSearchProvider, 'Web search provider adapter'),
-                adminService.updateConfig('web_search_key', configValues.webSearchKey, 'Web search API key'),
-                adminService.updateConfig('web_search_base_url', configValues.webSearchBaseUrl, 'Web search API base URL'),
-                adminService.updateConfig('web_search_max_results', configValues.webSearchMaxResults, 'Maximum web results per AI request'),
-            ])
-            const result = await adminService.testWebSearchConfig()
-            setWebSearchTestResult(result)
-        } catch (error: unknown) {
-            console.error('Failed to test web search config:', error)
-            setWebSearchTestResult({
-                success: false,
-                service: 'web_search',
-                error: getErrorMessage(error, '请求测试接口失败')
-            })
-        } finally {
-            setIsTestingWebSearch(false)
-            setIsSavingWebSearch(false)
-        }
-    }
+    const handleTestEmbedding = () => runProbe('embedding', () => adminService.testEmbeddingConfig({
+        provider: configValues.embeddingProvider,
+        base_url: configValues.embeddingBaseUrl,
+        model: configValues.embeddingModel,
+        api_key: configValues.embeddingKey,
+        embedding_type: configValues.embeddingType,
+        group_id: configValues.embeddingGroupId,
+        dimensions: configValues.embeddingDimensions.trim() ? Number(configValues.embeddingDimensions) : null,
+    }))
 
-    const handleTestDocumentParse = async () => {
-        try {
-            setIsTestingDocumentParse(true)
-            setIsSavingDocumentParse(true)
-            setDocumentParseTestResult(null)
-            await Promise.all([
-                adminService.updateConfig('document_parse_provider', configValues.documentParseProvider, 'Document parser provider'),
-                adminService.updateConfig('mineru_api_token', configValues.mineruApiToken, 'MinerU API token'),
-                adminService.updateConfig('mineru_base_url', configValues.mineruBaseUrl, 'MinerU API base URL'),
-                adminService.updateConfig('mineru_model_version', configValues.mineruModelVersion, 'MinerU model version'),
-                adminService.updateConfig('mineru_enable_table', configValues.mineruEnableTable, 'MinerU table parsing switch'),
-                adminService.updateConfig('mineru_enable_formula', configValues.mineruEnableFormula, 'MinerU formula parsing switch'),
-                adminService.updateConfig('mineru_is_ocr', configValues.mineruIsOcr, 'MinerU OCR switch'),
-                adminService.updateConfig('mineru_language', configValues.mineruLanguage, 'MinerU language'),
-            ])
-            const result = await adminService.testDocumentParseConfig()
-            setDocumentParseTestResult(result)
-        } catch (error: unknown) {
-            console.error('Failed to test document parser config:', error)
-            setDocumentParseTestResult({
-                success: false,
-                service: 'document_parse',
-                error: getErrorMessage(error, '请求测试接口失败')
-            })
-        } finally {
-            setIsTestingDocumentParse(false)
-            setIsSavingDocumentParse(false)
-        }
-    }
+    const handleTestWebSearch = () => runProbe('web_search', () => adminService.testWebSearchConfig({
+        provider: configValues.webSearchProvider,
+        base_url: configValues.webSearchBaseUrl,
+        api_key: configValues.webSearchKey,
+        enabled: asConfigBoolean(configValues.webSearchEnabled),
+        learner_enabled: asConfigBoolean(configValues.webSearchLearnerEnabled),
+        max_results: Number(configValues.webSearchMaxResults),
+    }))
+
+    const handleTestDocumentParse = () => runProbe('document_parse', () => adminService.testDocumentParseConfig({
+        provider: configValues.documentParseProvider,
+        base_url: configValues.mineruBaseUrl,
+        api_token: configValues.mineruApiToken,
+        model_version: configValues.mineruModelVersion,
+        language: configValues.mineruLanguage,
+        enable_table: asConfigBoolean(configValues.mineruEnableTable),
+        enable_formula: asConfigBoolean(configValues.mineruEnableFormula),
+        is_ocr: asConfigBoolean(configValues.mineruIsOcr),
+    }))
 
     const handleSave = async () => {
         const validationError = validateRuntimeConfig()
@@ -834,10 +795,10 @@ export default function SystemConfig() {
                     <Button
                         className="bg-indigo-600 hover:bg-indigo-700 text-white gap-2 shadow-lg shadow-indigo-100"
                         onClick={handleSave}
-                        disabled={isSaving}
+                        disabled={isSaving || isTestingAnyConfig}
                     >
                         {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                        {isSaving ? '正在同步...' : '保存更改'}
+                        {isSaving ? '正在同步...' : '保存并生效'}
                     </Button>
                 </div>
             </div>
@@ -845,7 +806,7 @@ export default function SystemConfig() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 {/* Dialogue LLM Config Group */}
                 <div className="bg-white p-6 rounded-2xl border border-gray-100 shadow-sm space-y-6">
-                    <div className="flex justify-between items-center border-b border-gray-50 pb-4">
+                    <div className="flex flex-wrap justify-between items-center gap-2 border-b border-gray-50 pb-4">
                         <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2">
                             <ShieldCheck className="w-5 h-5 text-indigo-600" />
                             对话模型服务 (Chat LLM)
@@ -856,20 +817,20 @@ export default function SystemConfig() {
                                 size="sm"
                                 className="h-8 text-slate-600 border-slate-200 hover:bg-slate-50 gap-1.5 font-bold"
                                 onClick={handleTestLLM}
-                                disabled={isTestingLLM || isSavingLLM}
+                                disabled={isSaving || isTestingLLM || isSavingLLM}
                             >
                                 {isTestingLLM ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-                                保存并测试
+                                测试当前配置
                             </Button>
                             <Button
                                 variant="ghost"
                                 size="sm"
                                 className="h-8 text-indigo-600 hover:text-indigo-700 hover:bg-indigo-50 gap-1.5 font-bold"
                                 onClick={handleSaveLLM}
-                                disabled={isSavingLLM}
+                                disabled={isSaving || isTestingLLM || isSavingLLM}
                             >
                                 {isSavingLLM ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                                同步配置
+                                保存配置
                             </Button>
                         </div>
                     </div>
@@ -1041,13 +1002,13 @@ export default function SystemConfig() {
                             <p>DeepSeek：provider=deepseek，Base URL=https://api.deepseek.com，model=deepseek-chat 或 deepseek-reasoner。</p>
                             <p className="text-indigo-800/80">如果服务商使用 OpenAI Chat Completions 兼容协议，通常都填写 `openai_compatible`。</p>
                         </div>
-                        {renderTestResult(llmTestResult)}
+                        {renderTestResult(probeResults.llm)}
                     </div>
                 </div>
 
                 {/* Embedding Config Group */}
                 <div className="bg-white p-6 rounded-2xl border border-gray-100 shadow-sm space-y-6">
-                    <div className="flex justify-between items-center border-b border-gray-50 pb-4">
+                    <div className="flex flex-wrap justify-between items-center gap-2 border-b border-gray-50 pb-4">
                         <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2">
                             <Cpu className="w-5 h-5 text-emerald-600" />
                             向量模型服务 (Embedding)
@@ -1058,20 +1019,20 @@ export default function SystemConfig() {
                                 size="sm"
                                 className="h-8 text-slate-600 border-slate-200 hover:bg-slate-50 gap-1.5 font-bold"
                                 onClick={handleTestEmbedding}
-                                disabled={isTestingEmbedding || isSavingEmbedding}
+                                disabled={isSaving || isTestingEmbedding || isSavingEmbedding}
                             >
                                 {isTestingEmbedding ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-                                保存并测试
+                                测试当前配置
                             </Button>
                             <Button
                                 variant="ghost"
                                 size="sm"
                                 className="h-8 text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50 gap-1.5 font-bold"
                                 onClick={handleSaveEmbedding}
-                                disabled={isSavingEmbedding}
+                                disabled={isSaving || isTestingEmbedding || isSavingEmbedding}
                             >
                                 {isSavingEmbedding ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                                同步配置
+                                保存配置
                             </Button>
                         </div>
                     </div>
@@ -1188,13 +1149,13 @@ export default function SystemConfig() {
                             <p>SiliconFlow Qwen3 示例：provider=openai_compatible，Base URL=https://api.siliconflow.cn/v1，model=Qwen/Qwen3-Embedding-4B，dimensions=1024 或 1536。</p>
                             <p className="text-emerald-800/80">注意：更换向量模型时，向量维度必须与 Qdrant collection 的维度一致；如维度不同，需要重建向量集合。</p>
                         </div>
-                        {renderTestResult(embeddingTestResult)}
+                        {renderTestResult(probeResults.embedding)}
                     </div>
                 </div>
 
                 {/* Web Search Config Group */}
                 <div className="bg-white p-6 rounded-2xl border border-gray-100 shadow-sm space-y-6">
-                    <div className="flex justify-between items-center border-b border-gray-50 pb-4">
+                    <div className="flex flex-wrap justify-between items-center gap-2 border-b border-gray-50 pb-4">
                         <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2">
                             <Globe className="w-5 h-5 text-sky-600" />
                             联网检索（可选）
@@ -1205,20 +1166,20 @@ export default function SystemConfig() {
                                 size="sm"
                                 className="h-8 text-slate-600 border-slate-200 hover:bg-slate-50 gap-1.5 font-bold"
                                 onClick={handleTestWebSearch}
-                                disabled={isTestingWebSearch || isSavingWebSearch}
+                                disabled={isSaving || isTestingWebSearch || isSavingWebSearch}
                             >
                                 {isTestingWebSearch ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-                                保存并测试
+                                测试当前配置
                             </Button>
                             <Button
                                 variant="ghost"
                                 size="sm"
                                 className="h-8 text-sky-600 hover:text-sky-700 hover:bg-sky-50 gap-1.5 font-bold"
                                 onClick={handleSaveWebSearch}
-                                disabled={isSavingWebSearch}
+                                disabled={isSaving || isTestingWebSearch || isSavingWebSearch}
                             >
                                 {isSavingWebSearch ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                                同步配置
+                                保存配置
                             </Button>
                         </div>
                     </div>
@@ -1306,13 +1267,13 @@ export default function SystemConfig() {
                             <p>两项平台开关独立。教师还需在本班启用对应权限；学生主动检索只向服务商发送学生填写的检索词。</p>
                             <p>示例：provider=searxng，Base URL=https://your-searxng.example.com；provider=tavily，Base URL=https://api.tavily.com/search。</p>
                         </div>
-                        {renderTestResult(webSearchTestResult)}
+                        {renderTestResult(probeResults.web_search)}
                     </div>
                 </div>
 
                 {/* Document Parse Config Group */}
                 <div className="bg-white p-6 rounded-2xl border border-gray-100 shadow-sm space-y-6">
-                    <div className="flex justify-between items-center border-b border-gray-50 pb-4">
+                    <div className="flex flex-wrap justify-between items-center gap-2 border-b border-gray-50 pb-4">
                         <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2">
                             <FileSearch className="w-5 h-5 text-violet-600" />
                             文档解析服务 (MinerU)
@@ -1323,20 +1284,20 @@ export default function SystemConfig() {
                                 size="sm"
                                 className="h-8 text-slate-600 border-slate-200 hover:bg-slate-50 gap-1.5 font-bold"
                                 onClick={handleTestDocumentParse}
-                                disabled={isTestingDocumentParse || isSavingDocumentParse}
+                                disabled={isSaving || isTestingDocumentParse || isSavingDocumentParse}
                             >
                                 {isTestingDocumentParse ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-                                保存并测试
+                                测试当前配置
                             </Button>
                             <Button
                                 variant="ghost"
                                 size="sm"
                                 className="h-8 text-violet-600 hover:text-violet-700 hover:bg-violet-50 gap-1.5 font-bold"
                                 onClick={handleSaveDocumentParse}
-                                disabled={isSavingDocumentParse}
+                                disabled={isSaving || isTestingDocumentParse || isSavingDocumentParse}
                             >
                                 {isSavingDocumentParse ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                                同步配置
+                                保存配置
                             </Button>
                         </div>
                     </div>
@@ -1425,7 +1386,7 @@ export default function SystemConfig() {
                             <p>教师端课程资源和学生端小组资料共用同一解析管线：上传到 MinIO 后，后端生成临时下载 URL 交给 MinerU，完成后保存 Markdown 并写入 Qdrant。</p>
                             <p>资源卡片上的小图标会显示解析状态：等待、解析中、已入库、失败或不支持。</p>
                         </div>
-                        {renderTestResult(documentParseTestResult)}
+                        {renderTestResult(probeResults.document_parse)}
                     </div>
                 </div>
 
@@ -1765,7 +1726,7 @@ export default function SystemConfig() {
                                 onChange={(e) => updateTempModel({ usage: e.target.value })}
                             />
                         </div>
-                        {renderTestResult(tempModelTestResult)}
+                        {renderTestResult(tempModelTestResult, false)}
                     </div>
 
                     <DialogFooter className="mt-8 gap-3 sm:justify-start">

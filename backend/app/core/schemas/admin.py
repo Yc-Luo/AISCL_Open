@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool
 
 
 class SystemConfigResponse(BaseModel):
@@ -26,6 +26,52 @@ class SystemConfigUpdateRequest(BaseModel):
 
     value: str
     description: Optional[str] = None
+
+
+class ConfigProbeDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1, max_length=64)
+    base_url: str = Field(max_length=2048)
+
+
+class DialogueProbeDraft(ConfigProbeDraft):
+    model: str = Field(min_length=1, max_length=256)
+    api_key: SecretStr = Field(max_length=4096)
+    api_key_pool: SecretStr = Field(max_length=16384)
+
+
+class EmbeddingProbeDraft(ConfigProbeDraft):
+    model: str = Field(min_length=1, max_length=256)
+    api_key: SecretStr = Field(max_length=4096)
+    embedding_type: str = Field(max_length=32)
+    group_id: str = Field(max_length=256)
+    dimensions: int | None = Field(ge=1, le=65536, strict=True)
+
+
+class WebSearchProbeDraft(ConfigProbeDraft):
+    api_key: SecretStr = Field(max_length=4096)
+    enabled: StrictBool
+    learner_enabled: StrictBool
+    max_results: int = Field(ge=1, le=5, strict=True)
+
+
+class DocumentParseProbeDraft(ConfigProbeDraft):
+    api_token: SecretStr = Field(max_length=4096)
+    model_version: str = Field(max_length=64)
+    enable_table: StrictBool
+    enable_formula: StrictBool
+    is_ocr: StrictBool
+    language: str = Field(max_length=32)
+
+
+class LLMModelTestRequest(BaseModel):
+    """Candidate model-pool entry, tested before it is added."""
+
+    id: str = Field(min_length=1, max_length=256)
+    provider: str = Field(default="openai_compatible", max_length=64)
+    base_url: str | None = Field(default=None, max_length=2048)
+    api_key: SecretStr | None = Field(default=None, max_length=4096)
 
 
 class SystemLogResponse(BaseModel):

@@ -164,15 +164,7 @@ class WebSearchService:
             return await self._search_serpapi(query, config, limit)
         return await self._search_searxng(query, config, limit)
 
-    async def test_search(self) -> Dict[str, Any]:
-        config = await self.get_config()
-        if not (config.enabled or config.learner_enabled):
-            return {
-                "success": False,
-                "service": "web_search",
-                "error": "联网检索未启用。请先打开学生主动检索或 AI 联网兜底。",
-                "config": self.safe_summary(config),
-            }
+    async def test_search(self, config: WebSearchConfig) -> Dict[str, Any]:
         if not config.is_configured():
             return {
                 "success": False,
@@ -191,7 +183,6 @@ class WebSearchService:
         return {
             "success": True,
             "service": "web_search",
-            "response_preview": results[0].get("title") or results[0].get("content", "")[:80],
             "result_count": len(results),
             "config": self.safe_summary(config),
         }

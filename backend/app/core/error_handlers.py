@@ -11,8 +11,9 @@ from pydantic import ValidationError
 logger = logging.getLogger(__name__)
 
 
-def _is_teacher_model_route(request: Request) -> bool:
-    return request.url.path.startswith("/api/v1/teacher-model-connections") or request.url.path.startswith("/teacher-model-connections")
+def _is_sensitive_config_route(request: Request) -> bool:
+    path = request.url.path.removeprefix("/api/v1")
+    return path.startswith(("/teacher-model-connections", "/admin/system-configs/test-"))
 
 
 async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
@@ -43,8 +44,8 @@ async def validation_exception_handler(request: Request, exc: ValidationError) -
         # Fallback if serialization fails
         error_details = [{"message": str(exc)}]
 
-    if _is_teacher_model_route(request):
-        error_details = [{"message": "Invalid model connection settings"}]
+    if _is_sensitive_config_route(request):
+        error_details = [{"message": "Invalid connection settings"}]
 
     logger.warning(
         f"Validation Error: {error_details} "
@@ -74,8 +75,8 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
         error_details = [{"message": str(exc)}]
         body = "Could not parse body"
 
-    if _is_teacher_model_route(request):
-        error_details = [{"message": "Invalid model connection settings"}]
+    if _is_sensitive_config_route(request):
+        error_details = [{"message": "Invalid connection settings"}]
         body = "[redacted]"
 
     logger.warning(
@@ -98,8 +99,8 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
 
 async def general_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     """Handle general exceptions with proper logging."""
-    if _is_teacher_model_route(request):
-        logger.error("Teacher model connection request failed (%s)", type(exc).__name__)
+    if _is_sensitive_config_route(request):
+        logger.error("Connection configuration request failed (%s)", type(exc).__name__)
     else:
         logger.error(
             f"Unhandled Exception: {type(exc).__name__}: {str(exc)} "

@@ -363,9 +363,8 @@ class DocumentParseService:
             content_json = archive.read(content_name) if content_name else None
             return markdown, content_json
 
-    async def test_mineru_config(self) -> dict:
+    async def test_mineru_config(self, config: MinerUConfig) -> dict:
         """Return a non-invasive MinerU connectivity check."""
-        config = await self.get_mineru_config()
         if not config.enabled:
             return {
                 "success": False,
@@ -373,34 +372,26 @@ class DocumentParseService:
                 "error": "MinerU 未启用或 API Token 未配置。",
                 "config": self.safe_summary(config),
             }
-        try:
-            api_base = self._api_base_url(config.base_url)
-            async with httpx.AsyncClient(timeout=15) as client:
-                response = await client.get(
-                    f"{api_base}/extract/task/aiscl-connectivity-test",
-                    headers={"Authorization": f"Bearer {config.api_token}", "Accept": "*/*"},
-                )
-            # A valid token commonly returns a structured not-found response for a fake task.
-            if response.status_code in {200, 404}:
-                return {
-                    "success": True,
-                    "service": "document_parse",
-                    "response_preview": "MinerU API reachable",
-                    "config": self.safe_summary(config),
-                }
+        api_base = self._api_base_url(config.base_url)
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.get(
+                f"{api_base}/extract/task/aiscl-connectivity-test",
+                headers={"Authorization": f"Bearer {config.api_token}", "Accept": "*/*"},
+            )
+        # A valid token commonly returns a structured not-found response for a fake task.
+        if response.status_code in {200, 404}:
             return {
-                "success": False,
+                "success": True,
                 "service": "document_parse",
-                "error": f"MinerU 返回 HTTP {response.status_code}",
+                "response_preview": "MinerU API reachable",
                 "config": self.safe_summary(config),
             }
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "success": False,
-                "service": "document_parse",
-                "error": str(exc),
-                "config": self.safe_summary(config),
-            }
+        return {
+            "success": False,
+            "service": "document_parse",
+            "error": f"MinerU 返回 HTTP {response.status_code}",
+            "config": self.safe_summary(config),
+        }
 
     @staticmethod
     def safe_summary(config: MinerUConfig) -> dict:

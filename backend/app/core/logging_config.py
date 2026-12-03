@@ -37,6 +37,8 @@ def setup_logging() -> None:
     logging.getLogger('beanie').setLevel(logging.WARNING)
     logging.getLogger('uvicorn').setLevel(logging.INFO)
     logging.getLogger('fastapi').setLevel(logging.INFO)
+    # Provider request URLs can carry search queries and API credentials.
+    logging.getLogger('httpx').setLevel(logging.WARNING)
 
     # Log startup information
     logger.info("Logging configured with level: %s", settings.LOG_LEVEL)

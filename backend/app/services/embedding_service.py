@@ -128,6 +128,13 @@ class EmbeddingService:
         config = await EmbeddingService._resolve_config()
         if not settings.RAG_VECTOR_ENABLED:
             return []
+        return await EmbeddingService.embed_with_config(cleaned_texts, config=config, purpose=purpose)
+
+    @staticmethod
+    async def embed_with_config(
+        cleaned_texts: List[str], *, config: EmbeddingRuntimeConfig, purpose: Optional[str],
+    ) -> List[List[float]]:
+        """Call the provider with explicitly resolved settings, including admin probes."""
         if config.provider == "minimax" and config.api_key:
             vectors = await EmbeddingService._embed_with_minimax(
                 cleaned_texts,
@@ -202,7 +209,7 @@ class EmbeddingService:
 
         vectors = EmbeddingService._extract_vectors(data)
         if not vectors:
-            logger.warning("MiniMax embedding response contained no vectors: %s", data)
+            logger.warning("MiniMax embedding response contained no usable vectors")
         return vectors
 
     @staticmethod
