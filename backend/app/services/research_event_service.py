@@ -4,6 +4,8 @@ from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+from app.core.datetime_utils import ensure_aware_utc
+from app.core.schemas.research_events import WEB_FALLBACK_STATUSES
 from app.repositories.project import Project
 from app.repositories.research_event import ResearchEvent
 
@@ -686,6 +688,7 @@ class ResearchEventService:
         key_event_counts: Counter[str] = Counter()
         stages = set()
         experiment_versions = set()
+        latest_group_web_fallback = None
 
         key_events = {
             "learning_stage_enter",
@@ -707,6 +710,15 @@ class ResearchEventService:
                 stages.add(event.stage_id)
             if event.experiment_version_id:
                 experiment_versions.add(event.experiment_version_id)
+            if (
+                latest_group_web_fallback is None and event.event_domain == "rag"
+                and event.event_type == "retrieval_requested" and event.actor_type == "ai_assistant"
+                and event.room_id == f"project:{project_id}"
+                and not any(event.payload.get(flag) for flag in ("private", "teacher_help_request", "teacher_private_reply"))
+            ):
+                status = event.payload.get("web_fallback_status")
+                if status in WEB_FALLBACK_STATUSES and status != "not_requested":
+                    latest_group_web_fallback = {"status": status, "event_time": ensure_aware_utc(event.event_time)}
 
         if project and getattr(project, "experiment_version", None):
             experiment_version = project.experiment_version
@@ -730,6 +742,7 @@ class ResearchEventService:
             "has_stage_events": event_domain_counts.get("stage_transition", 0) > 0,
             "has_rule_accept_events": key_event_counts.get("scaffold_rule_recommendation_accept", 0) > 0,
             "last_event_time": events[0].event_time if events else None,
+            "latest_group_web_fallback": latest_group_web_fallback,
             "event_domain_counts": dict(event_domain_counts),
             "key_event_counts": dict(key_event_counts),
         }

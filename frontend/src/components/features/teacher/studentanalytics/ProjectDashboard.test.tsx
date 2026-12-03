@@ -22,7 +22,10 @@ const privateMessage = 'private tutor message fixture'
 const groupChat = { messages: [{ content: 'group chat fixture' }], total: 1 }
 const responses = new Map<string, unknown>([
     [`${projectPath}/dashboard`, null],
-    [`${projectPath}/research-health`, { event_domain_counts: {}, key_event_counts: {} }],
+    [`${projectPath}/research-health`, {
+        project_id: 'group-1', event_domain_counts: {}, key_event_counts: {},
+        latest_group_web_fallback: { status: 'no_results', event_time: '2026-06-04T10:00:00Z' },
+    }],
     [`${projectPath}/research-events`, { events: [], total: 0 }],
     [`${projectPath}/group-stage-features`, { features: [], total: 0 }],
     [`${projectPath}/lsa-ready`, { sequences: [], total: 0 }],
@@ -70,6 +73,14 @@ afterEach(() => {
 })
 
 describe('teacher research exports', () => {
+    it('surfaces the latest public group AI web decision without exporting', async () => {
+        await openDashboard()
+        expect(screen.getByText('最近一次群聊 AI 联网判断')).toBeTruthy()
+        expect(screen.getByText('无结果')).toBeTruthy()
+        expect(requestedPaths()).not.toContain(tutorPath)
+        expect(downloads).toEqual([])
+    })
+
     it.each(['导出常规研究数据包', '常规研究数据包 JSON'])('excludes private tutor transcripts via %s', async (name) => {
         const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
         await openDashboard()

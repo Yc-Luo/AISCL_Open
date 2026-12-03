@@ -468,6 +468,50 @@ async def test_research_export_joins_search_click_and_saved_source(store, classr
         assert card["source_url"] == "https://example.test/paper"
 
 
+async def test_export_includes_public_group_ai_web_decisions_without_queries_or_private_tutor_data(
+    store, classroom, tmp_path,
+):
+    context = {
+        "project_id": classroom.project, "group_id": f"project:{classroom.project}",
+        "room_id": f"project:{classroom.project}", "actor_type": "ai_assistant",
+        "event_domain": "rag", "stage_id": "meaning_exploration",
+    }
+    for index, (event, status) in enumerate((
+        ("retrieval_requested", "local_evidence"),
+        ("retrieval_requested", "failed"),
+        ("web_search_requested", "failed"),
+    )):
+        store.add(
+            builder.ResearchEvent, **context, event_type=event,
+            event_time=START + timedelta(seconds=index),
+            payload={"web_fallback_status": status, "query_length": 12, "result_count": 0,
+                     "query": "RAW QUERY", "error": "PROVIDER ERROR"},
+        )
+    for overrides, status in (
+        ({"actor_type": "ai_tutor"}, "no_results"),
+        ({"room_id": "private:assistant"}, "succeeded"),
+        ({}, "invalid"),
+    ):
+        store.add(
+            builder.ResearchEvent, **{**context, **overrides}, event_type="retrieval_requested",
+            event_time=START, payload={"web_fallback_status": status},
+        )
+    data = await collect(classroom, "research", from_date=DAY, through_date=DAY)
+    path = tmp_path / "ai-search.zip"
+    builder.write_teacher_export(str(path), classroom.course, data, profile="research", include_files=False)
+    with zipfile.ZipFile(path) as archive:
+        csv_path = next(name for name in archive.namelist() if name.endswith("/event_sequence.csv"))
+        events = _csv(archive, csv_path)
+        assert [(row["event_type"], row["web_fallback_status"]) for row in events] == [
+            ("retrieval_requested", "local_evidence"),
+            ("retrieval_requested", "failed"),
+            ("web_search_requested", "failed"),
+        ]
+        text = archive.read(csv_path).decode("utf-8-sig")
+        assert "RAW QUERY" not in text and "PROVIDER ERROR" not in text
+        assert all(row["query_length"] == "12" and row["result_count"] == "0" for row in events)
+
+
 async def test_board_export_replays_confirmed_changes_and_keeps_observations_separate(store, classroom, tmp_path):
     scope = {"project_id": classroom.project}
     other_group = store.add(builder.Project, course_id=str(classroom.course.id), name="Other group")

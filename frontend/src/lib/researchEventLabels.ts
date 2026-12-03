@@ -77,6 +77,23 @@ const NODE_TYPE_LABELS: Record<string, string> = {
   rebuttal: '回应反驳节点',
 }
 
+const WEB_FALLBACK_STATUS_LABELS = new Map([
+  ['not_requested', '未请求'],
+  ['role_restricted', '角色不允许'],
+  ['local_evidence', '已找到本地证据'],
+  ['query_ineligible', '查询不符合条件'],
+  ['course_disabled', '班级未启用'],
+  ['platform_disabled', '平台未启用'],
+  ['provider_unavailable', '搜索服务不可用'],
+  ['succeeded', '成功'],
+  ['no_results', '无结果'],
+  ['failed', '失败'],
+])
+
+export function getWebFallbackStatusLabel(status: unknown): string | undefined {
+  return typeof status === 'string' ? WEB_FALLBACK_STATUS_LABELS.get(status) : undefined
+}
+
 const EVENT_TYPE_META: Record<string, EventTypeMeta> = {
   peer_message_send: {
     label: '小组消息发送',
@@ -328,6 +345,11 @@ const EVENT_TYPE_META: Record<string, EventTypeMeta> = {
     description: 'AI 回答前根据问题从项目知识库、文档或聊天记录中检索上下文。',
     analysisCategory: '检索增强',
   },
+  web_search_requested: {
+    label: 'AI网页兜底搜索',
+    description: 'AI 在检索时尝试使用网页搜索补充证据。',
+    analysisCategory: '检索增强',
+  },
   learner_web_search: {
     label: '学生搜索网页',
     description: '学习者在小组资料中主动提交网页检索。',
@@ -452,7 +474,13 @@ const buildDetailLabel = (
   if (event.event_type === 'retrieval_requested') {
     const wikiCount = Number(payload.wiki_result_count || 0)
     const resultCount = Number(payload.result_count || 0)
-    return `检索结果：${resultCount}条，其中Wiki ${wikiCount}条`
+    const detail = `检索结果：${resultCount}条，其中Wiki ${wikiCount}条`
+    const statusLabel = getWebFallbackStatusLabel(payload.web_fallback_status)
+    return statusLabel ? `${detail}；网页兜底：${statusLabel}` : detail
+  }
+
+  if (event.event_type === 'web_search_requested') {
+    return `网页结果：${Number(payload.result_count || 0)}条`
   }
 
   const nodeType = getFirstString(payload, ['node_type', 'to_type'])

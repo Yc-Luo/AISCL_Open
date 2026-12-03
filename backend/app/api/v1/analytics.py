@@ -17,6 +17,7 @@ from app.core.schemas.analytics import (
     SuccessResponse,
 )
 from app.core.schemas.research_events import (
+    AI_RETRIEVAL_EVENTS,
     LEARNER_WEB_EVENTS,
     GroupStageFeatureListResponse,
     GroupStageFeatureRow,
@@ -219,6 +220,8 @@ async def receive_research_events_batch(
 
     if any(event.event_type in LEARNER_WEB_EVENTS for event in batch_data.events):
         raise HTTPException(status_code=403, detail="Learner search events must be recorded by the search API")
+    if any(event.event_type in AI_RETRIEVAL_EVENTS for event in batch_data.events):
+        raise HTTPException(status_code=403, detail="AI search events must be recorded by the retrieval service")
 
     count = await research_event_service.record_batch_events(
         [event.model_dump() for event in batch_data.events],

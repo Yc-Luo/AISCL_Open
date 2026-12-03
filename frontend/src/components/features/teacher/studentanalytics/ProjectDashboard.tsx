@@ -18,7 +18,7 @@ import { projectService } from '../../../../services/api/project';
 import { ResearchProjectHealth, analyticsService } from '../../../../services/api/analytics';
 import { ExperimentVersion, Project } from '../../../../types';
 import { trackingService } from '../../../../services/tracking/TrackingService';
-import { buildReadableResearchEventRow, getResearchEventCodebook } from '../../../../lib/researchEventLabels';
+import { buildReadableResearchEventRow, getResearchEventCodebook, getWebFallbackStatusLabel } from '../../../../lib/researchEventLabels';
 import { CANONICAL_STAGES, formatStageLabel } from '../../../../lib/stageModel';
 
 const parseCsvList = (value: string): string[] =>
@@ -144,6 +144,9 @@ export default function ProjectDashboard() {
     const [fetchingResearchHealth, setFetchingResearchHealth] = useState(false);
     const [exportingResearch, setExportingResearch] = useState<string | null>(null);
     const [researchExportMessage, setResearchExportMessage] = useState<string | null>(null);
+    const latestWebFallback = researchHealth?.project_id === selectedProjectId
+        ? researchHealth?.latest_group_web_fallback : null;
+    const latestWebFallbackLabel = getWebFallbackStatusLabel(latestWebFallback?.status);
 
     useEffect(() => {
         const fetchProjects = async () => {
@@ -1044,6 +1047,15 @@ export default function ProjectDashboard() {
                     </div>
                 ) : researchHealth ? (
                     <div className="mt-6 space-y-4">
+                        {latestWebFallback && latestWebFallbackLabel && (
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-100 pb-3 text-sm">
+                                <span className="font-semibold text-slate-700">最近一次群聊 AI 联网判断</span>
+                                <span>{latestWebFallbackLabel}</span>
+                                <time dateTime={latestWebFallback.event_time} className="text-slate-500">
+                                    {new Date(latestWebFallback.event_time).toLocaleString('zh-CN', { hour12: false })}
+                                </time>
+                            </div>
+                        )}
                         <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
                             <div className="rounded-xl border border-slate-100 bg-slate-50 px-4 py-3">
                                 <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">研究事件总量</div>

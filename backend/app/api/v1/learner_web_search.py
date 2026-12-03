@@ -1,12 +1,9 @@
 """Explicit web searches initiated by students in their group workspace."""
 
-import ipaddress
 import logging
-import socket
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from typing import Literal
-from urllib.parse import urlsplit, urlunsplit
 
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -23,7 +20,7 @@ from app.repositories.research_event import ResearchEvent
 from app.repositories.user import User
 from app.repositories.wiki_item import WikiItem
 from app.services.auth_service import verify_token
-from app.services.web_search_service import MAX_WEB_QUERY_LENGTH, WebSearchConfig, web_search_service
+from app.services.web_search_service import MAX_WEB_QUERY_LENGTH, WebSearchConfig, public_search_result_url, web_search_service
 from app.services.wiki_service import wiki_service
 
 router = APIRouter(prefix="/projects/{project_id}/web-search", tags=["learner web search"])
@@ -62,36 +59,6 @@ async def _student_project(project_id: str, user: User) -> Project:
     ):
         raise HTTPException(status_code=404, detail="Group not available for learner search")
     return project
-
-
-def _external_url(value: str) -> str | None:
-    if not value or len(value) > 1800 or "\\" in value or any(c.isspace() or ord(c) < 32 for c in value):
-        return None
-    try:
-        parsed = urlsplit(value)
-        host = (parsed.hostname or "").rstrip(".")
-        if parsed.scheme not in {"http", "https"} or not host or parsed.username is not None or "%" in host:
-            return None
-        try:
-            if not ipaddress.ip_address(host).is_global:
-                return None
-        except ValueError:
-            if "." not in host or host.endswith((".localhost", ".local", ".internal")):
-                return None
-            # Browsers accept noncanonical IPv4 spellings that ipaddress rejects.
-            try:
-                socket.inet_aton(host)
-            except OSError:
-                pass
-            else:
-                return None
-        port = parsed.port
-        netloc = f"[{host}]" if ":" in host else host
-        if port and not ((parsed.scheme == "https" and port == 443) or (parsed.scheme == "http" and port == 80)):
-            netloc = f"{netloc}:{port}"
-        return urlunsplit((parsed.scheme, netloc, parsed.path or "/", parsed.query, ""))
-    except ValueError:
-        return None
 
 
 async def _record(project: Project, user: User, kind: str, payload: dict) -> ResearchEvent:
@@ -149,7 +116,7 @@ async def search(project_id: str, body: SearchBody, request: Request, user: User
     results = []
     seen = set()
     for rank, row in enumerate(raw, start=1):
-        url = _external_url(str(row.get("url") or ""))
+        url = public_search_result_url(str(row.get("url") or ""))
         if not url or url in seen:
             continue
         seen.add(url)

@@ -7,22 +7,27 @@ administrator.
 
 from __future__ import annotations
 
+import ipaddress
+import logging
 import re
-from dataclasses import dataclass
+import socket
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 from bson import ObjectId
 
 from app.core.config import settings
 from app.core.schemas.course import CourseWebSearchPolicy
+from app.core.schemas.research_events import WebFallbackStatus
 from app.repositories.course import Course
 from app.repositories.project import Project
 from app.repositories.system_config import SystemConfig
 
 
 MASKED_SECRET_VALUE = "********"
+logger = logging.getLogger(__name__)
 MAX_WEB_QUERY_LENGTH = 240
 SEARCH_KEY_PROVIDERS = {"tavily", "brave", "bing", "serpapi"}
 PLATFORM_OPERATION_TERMS = {
@@ -44,6 +49,43 @@ PLATFORM_OPERATION_TERMS = {
     "怎么用",
     "如何使用",
 }
+
+@dataclass
+class WebFallbackResult:
+    status: WebFallbackStatus
+    results: List[Dict[str, Any]] = field(default_factory=list)
+    query_length: int | None = None
+
+
+def public_search_result_url(value: str) -> str | None:
+    """Normalize a provider link for citation or display; do not fetch it."""
+    if not value or len(value) > 1800 or "\\" in value or any(c.isspace() or ord(c) < 32 for c in value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        host = (parsed.hostname or "").rstrip(".")
+        if parsed.scheme not in {"http", "https"} or not host or parsed.username is not None or "%" in host:
+            return None
+        try:
+            if not ipaddress.ip_address(host).is_global:
+                return None
+        except ValueError:
+            if "." not in host or host.endswith((".localhost", ".local", ".internal")):
+                return None
+            # Browsers accept noncanonical IPv4 spellings that ipaddress rejects.
+            try:
+                socket.inet_aton(host)
+            except OSError:
+                pass
+            else:
+                return None
+        port = parsed.port
+        netloc = f"[{host}]" if ":" in host else host
+        if port and not ((parsed.scheme == "https" and port == 443) or (parsed.scheme == "http" and port == 80)):
+            netloc = f"{netloc}:{port}"
+        return urlunsplit((parsed.scheme, netloc, parsed.path or "/", parsed.query, ""))
+    except ValueError:
+        return None
 
 
 @dataclass
@@ -133,14 +175,36 @@ class WebSearchService:
             ai_fallback_enabled=configured and config.enabled,
         )
 
-    async def search_for_project_fallback(self, project_id: str, query: str, *, max_results: int) -> List[Dict[str, Any]]:
+    async def search_for_project_fallback(self, project_id: str, query: str, *, max_results: int) -> WebFallbackResult:
         normalized = " ".join(query.split())
-        if len(normalized) > MAX_WEB_QUERY_LENGTH or not self.should_search(normalized) or not ObjectId.is_valid(project_id):
-            return []
-        project = await Project.get(project_id)
-        if not (await self.course_policy(project)).ai_fallback_enabled:
-            return []
-        return await self.search(normalized, max_results=max_results)
+        if len(normalized) > MAX_WEB_QUERY_LENGTH or not self.should_search(normalized):
+            return WebFallbackResult("query_ineligible")
+        try:
+            project = await Project.get(project_id) if ObjectId.is_valid(project_id) else None
+            if not (await self.course_policy(project)).ai_fallback_enabled:
+                return WebFallbackResult("course_disabled")
+            config = await self.get_config()
+        except Exception as exc:
+            logger.warning("Web fallback configuration unavailable: %s", type(exc).__name__)
+            return WebFallbackResult("provider_unavailable")
+        if not config.enabled:
+            return WebFallbackResult("platform_disabled")
+        if not config.is_configured():
+            return WebFallbackResult("provider_unavailable")
+
+        query_length = len(normalized)
+        try:
+            raw = await self._search_provider(normalized, config, max_results)
+        except Exception as exc:
+            logger.warning("Web search fallback failed: %s", type(exc).__name__)
+            return WebFallbackResult("failed", query_length=query_length)
+
+        usable = {}
+        for item in raw:
+            url = public_search_result_url(str(item.get("url") or ""))
+            if url and str(item.get("content") or "").strip():
+                usable.setdefault(url, {**item, "id": url, "url": url})
+        return WebFallbackResult("succeeded" if usable else "no_results", list(usable.values()), query_length)
 
     async def search(self, query: str, *, max_results: Optional[int] = None) -> List[Dict[str, Any]]:
         config = await self.get_config()

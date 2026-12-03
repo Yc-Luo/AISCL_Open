@@ -1,11 +1,19 @@
 """Schemas for research-mode event logging and export."""
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional, get_args
 
 from pydantic import BaseModel, Field
 
 LEARNER_WEB_EVENTS = frozenset({"learner_web_search", "learner_web_result_open", "learner_web_result_save"})
+AI_RETRIEVAL_EVENTS = frozenset({"retrieval_requested", "web_search_requested"})
+WebFallbackStatus = Literal[
+    "not_requested", "role_restricted", "local_evidence", "query_ineligible",
+    "course_disabled", "platform_disabled", "provider_unavailable",
+    "succeeded", "no_results", "failed",
+]
+WEB_FALLBACK_STATUSES = get_args(WebFallbackStatus)
+WEB_FALLBACK_ATTEMPTED = frozenset({"succeeded", "no_results", "failed"})
 
 
 class ResearchEventPayload(BaseModel):
@@ -182,6 +190,11 @@ class AITutorTranscriptListResponse(BaseModel):
     total: int
 
 
+class WebFallbackDecision(BaseModel):
+    status: WebFallbackStatus
+    event_time: datetime
+
+
 class ResearchProjectHealthResponse(BaseModel):
     """Minimal health snapshot for one project's research data."""
 
@@ -195,5 +208,6 @@ class ResearchProjectHealthResponse(BaseModel):
     has_stage_events: bool
     has_rule_accept_events: bool
     last_event_time: Optional[datetime] = None
+    latest_group_web_fallback: Optional[WebFallbackDecision] = None
     event_domain_counts: Dict[str, int] = Field(default_factory=dict)
     key_event_counts: Dict[str, int] = Field(default_factory=dict)

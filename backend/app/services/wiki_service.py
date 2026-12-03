@@ -11,6 +11,13 @@ from app.services.research_event_service import research_event_service
 class WikiService:
     """Service for project Wiki operations."""
 
+    _QUERY_FILLERS = frozenset({
+        "what", "which", "when", "where", "how", "why", "who", "the", "and", "or", "of", "to", "in",
+        "for", "is", "are", "about", "with", "can", "please", "find", "search", "help",
+        "research", "study", "studies", "evidence", "source", "sources", "paper", "papers",
+        "请帮我", "帮我找", "请查找", "查找有", "找有关", "有关的", "相关的", "的资料", "找资料",
+        "相关资", "关资料", "相关研", "关研究", "的研究", "的证据", "的文献", "有哪些", "有没有",
+    })
     @staticmethod
     def _to_response_dict(item: WikiItem) -> Dict[str, Any]:
         """Convert a Wiki item document to an API-friendly dict."""
@@ -64,37 +71,37 @@ class WikiService:
 
     @staticmethod
     def _terms(query: str) -> List[str]:
-        """Build lightweight search terms for Chinese and whitespace-separated text."""
-        normalized = re.sub(r"\s+", " ", (query or "").strip().lower())
-        if not normalized:
-            return []
-        terms = {normalized}
-        for part in re.split(r"[\s,，。；;：:、!?！？()（）\"'“”]+", normalized):
+        """Use complete Latin words and short Chinese phrases, not arbitrary bigrams."""
+        terms = set()
+        for part in re.findall(r"[\u3400-\u9fff]+|[a-z0-9]+", (query or "").lower()):
             if len(part) >= 2:
                 terms.add(part)
-                if len(part) >= 6:
-                    terms.update(part[i : i + 2] for i in range(0, len(part) - 1))
-        return [term for term in terms if term]
+            if not part.isascii() and len(part) > 3:
+                terms.update(part[i : i + 3] for i in range(len(part) - 2))
+        return sorted(terms - WikiService._QUERY_FILLERS)
 
     @staticmethod
-    def _score_item(item: WikiItem, query: str) -> float:
+    def _contains_term(text: str, term: str) -> bool:
+        if term.isascii():
+            return bool(re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text))
+        return term in text
+
+    @staticmethod
+    def matches_query(text: str, query: str) -> bool:
+        normalized = text.lower()
+        return any(WikiService._contains_term(normalized, term) for term in WikiService._terms(query))
+
+    @staticmethod
+    def _score_item(item: WikiItem, terms: List[str]) -> float:
         """Score an item with deterministic keyword matching."""
-        terms = WikiService._terms(query)
         if not terms:
             return 0.0
 
-        title = (item.title or "").lower()
-        summary = (item.summary or "").lower()
-        content = (item.content or "").lower()
+        fields = [(item.title or "").lower(), (item.summary or "").lower(), (item.content or "").lower()]
         score = 0.0
         for term in terms:
-            if term in title:
-                score += 3.0
-            if term in summary:
-                score += 2.0
-            if term in content:
-                score += 1.0
-        if item.item_type in {"task_brief", "evidence", "stage_summary"}:
+            score += sum(weight for weight, text in zip((3, 2, 1), fields) if WikiService._contains_term(text, term))
+        if score and item.item_type in {"task_brief", "evidence", "stage_summary"}:
             score += 0.2
         return score
 
@@ -279,23 +286,22 @@ class WikiService:
 
         db_query = WikiService._build_query(project_id, group_id, item_type, item_types, stage_id)
         candidates = await WikiItem.find(db_query).sort("-updated_at").limit(100).to_list()
-        scored = [
-            (WikiService._score_item(item, query), item)
-            for item in candidates
-        ]
+        terms = WikiService._terms(query)
+        scored = [(WikiService._score_item(item, terms), item) for item in candidates]
         ranked = [
-            item for score, item in sorted(scored, key=lambda pair: pair[0], reverse=True)
+            (score, item) for score, item in sorted(scored, key=lambda pair: pair[0], reverse=True)
             if score > 0
         ]
-        if not ranked and candidates:
-            ranked = candidates[: min(limit, 2)]
+        if not ranked:
+            ranked = scored[: min(limit, 2)]
 
         return [
             {
                 **WikiService._to_response_dict(item),
-                "score": WikiService._score_item(item, query) or 0.1,
+                "score": score or 0.1,
+                "matched": score > 0,
             }
-            for item in ranked[:limit]
+            for score, item in ranked[:limit]
         ]
 
 

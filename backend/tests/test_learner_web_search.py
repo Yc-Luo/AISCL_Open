@@ -1,5 +1,6 @@
 import os
 from dataclasses import replace
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -13,18 +14,23 @@ from minio import Minio
 from motor.motor_asyncio import AsyncIOMotorClient
 
 with patch.object(Minio, "bucket_exists", return_value=True):
-    from app.api.v1 import ai, courses, learner_web_search
+    from app.api.v1 import ai, analytics, courses, learner_web_search
     from app.services.rag_service import rag_service
+    from app.websocket.handlers.chat_handler import _group_web_query
 
 from app.core.schemas.ai import AIChatRequest
 from app.core.schemas.course import CourseWebSearchPolicy
 from app.core.security import setup_rate_limiting
+from app.repositories.chat_log import ChatLog
 from app.repositories.course import Course
+from app.repositories.document import Document
 from app.repositories.project import Project
 from app.repositories.research_event import ResearchEvent
 from app.repositories.system_config import SystemConfig
 from app.repositories.wiki_item import WikiItem
 from app.services.web_search_service import WebSearchConfig
+from app.services.wiki_service import wiki_service
+from app.services.research_event_service import research_event_service
 
 
 @pytest.fixture
@@ -35,7 +41,9 @@ async def search_db():
     mongo = AsyncIOMotorClient(uri, serverSelectionTimeoutMS=3000)
     database = mongo[f"learner_search_test_{uuid4().hex}"]
     try:
-        await init_beanie(database=database, document_models=[Course, Project, WikiItem, ResearchEvent, SystemConfig])
+        await init_beanie(database=database, document_models=[
+            Course, Project, WikiItem, ResearchEvent, SystemConfig, ChatLog, Document,
+        ])
         yield database
     finally:
         await mongo.drop_database(database.name)
@@ -210,7 +218,7 @@ async def test_two_classes_select_search_modes_independently_and_ai_only_sends_e
         provider.reset_mock()
 
         wiki = type(rag_service)._wiki_retrieve
-        wiki.return_value = [{"id": "local", "type": "wiki", "content": "Local evidence"}]
+        wiki.return_value = [{"id": "local", "type": "wiki", "content": "Wave optics evidence", "matched": True}]
         assert (await retrieve(group_b, "wave optics"))["citations"][0]["resource_type"] == "wiki"
         wiki.return_value = []
         await admin_flags["web_search_enabled"].set({SystemConfig.value: "false"})
@@ -225,6 +233,128 @@ async def test_two_classes_select_search_modes_independently_and_ai_only_sends_e
         both = {"learner_enabled": True, "ai_fallback_enabled": True}
         pending = await client.put(path_a, json=both)
         assert pending.json() == {"policy": both, "platform_ready": {"learner_enabled": False, "ai_fallback_enabled": False}}
+
+
+async def test_real_wiki_background_and_the_current_chat_line_do_not_block_web_fallback(search_db, monkeypatch):
+    classroom = await Course(
+        name="Optics", teacher_id="teacher", semester="2026", invite_code="RAGTEST",
+        web_search_policy=CourseWebSearchPolicy(ai_fallback_enabled=True),
+    ).insert()
+    group = await Project(name="Optics group", course_id=str(classroom.id), owner_id="student").insert()
+    project_id = str(group.id)
+    query = "请帮我查找关于同伴互评的研究证据"
+    room_id = f"project:{project_id}"
+    service = learner_web_search.web_search_service
+    config = WebSearchConfig(True, "searxng", "", "https://search.example.test", 5)
+    monkeypatch.setattr(service, "get_config", AsyncMock(side_effect=lambda: config))
+    provider = AsyncMock(return_value=[
+        {"type": "web", "id": "good", "title": "Peer assessment", "content": "Comparable evidence.",
+         "url": "https://example.test/paper#source"},
+        {"type": "web", "id": "duplicate", "content": "Duplicate.", "url": "https://example.test/paper"},
+        {"type": "web", "id": "unsafe", "content": "Unsafe result.", "url": "http://127.0.0.1/paper"},
+        {"type": "web", "id": "empty", "title": "Title only", "content": "", "url": "https://example.test/empty"},
+    ])
+    monkeypatch.setattr(service, "_search_provider", provider)
+    monkeypatch.setattr(type(rag_service), "_vector_retrieve", AsyncMock(return_value=[]))
+    await WikiItem(
+        project_id=project_id, title="进度安排", content="组内分工和提交时段。", item_type="evidence",
+        created_by="student",
+    ).insert()
+    group_input = f"@AISCL智能助手：{query}"
+    current = await ChatLog(project_id=project_id, user_id="current-asker", content=group_input).insert()
+    await ChatLog(project_id=project_id, user_id="group-peer", content=f"小组还在讨论：{query}").insert()
+
+    unrelated, = await wiki_service.search_items(project_id, query)
+    assert unrelated["matched"] is False
+
+    async def retrieve(web_query=_group_web_query(group_input), **kwargs):
+        return await rag_service.retrieve_context(
+            project_id, "INTERNAL HISTORY", web_query=web_query,
+            current_chat_message_id=str(current.id),
+            room_id=room_id, group_id=room_id, actor_type="ai_assistant", **kwargs,
+        )
+
+    result = await retrieve()
+    assert result["web_fallback_status"] == "succeeded"
+    assert [(item["resource_type"], item["url"]) for item in result["citations"]] == [("web", "https://example.test/paper")]
+    assert "进度安排" in result["content"] and "协作背景" in result["content"]
+    assert "current-asker" not in result["content"] and "group-peer" in result["content"]
+    provider.assert_awaited_once_with(query, config, 5)
+
+    provider.return_value = []
+    empty = await retrieve()
+    assert empty["web_fallback_status"] == "no_results" and empty["citations"] == []
+    assert "进度安排" in empty["content"]
+    provider.side_effect = TimeoutError("DO NOT LOG PROVIDER ERROR")
+    failure = await retrieve()
+    assert failure["web_fallback_status"] == "failed" and failure["citations"] == []
+    assert "DO NOT LOG PROVIDER ERROR" not in failure["content"]
+    attempts = await ResearchEvent.find({"event_type": "web_search_requested"}).sort("event_time").to_list()
+    assert [event.payload["web_fallback_status"] for event in attempts] == ["succeeded", "no_results", "failed"]
+    assert all(event.payload["query_length"] == len(query) for event in attempts)
+    assert all(query not in str(event.payload) and "DO NOT LOG" not in str(event.payload) for event in attempts)
+
+    provider.reset_mock()
+    assert (await retrieve("如何使用平台查看通知"))["web_fallback_status"] == "query_ineligible"
+    platform_question = _group_web_query("＠AISCL智能助手，请问如何上传协作文档")
+    assert (await retrieve(platform_question))["web_fallback_status"] == "query_ineligible"
+    assert (await retrieve(source_types=["document"]))["web_fallback_status"] == "role_restricted"
+    assert (await retrieve(None))["web_fallback_status"] == "not_requested"
+    config = replace(config, enabled=False)
+    assert (await retrieve())["web_fallback_status"] == "platform_disabled"
+    config = replace(config, enabled=True, base_url="")
+    assert (await retrieve())["web_fallback_status"] == "provider_unavailable"
+    await classroom.set({Course.web_search_policy: CourseWebSearchPolicy()})
+    assert (await retrieve())["web_fallback_status"] == "course_disabled"
+    provider.assert_not_awaited()
+
+    await classroom.set({Course.web_search_policy: CourseWebSearchPolicy(ai_fallback_enabled=True)})
+    related = await WikiItem(
+        project_id=project_id, title="同伴互评方式", content="介绍同伴互评的评价方法和来源。", item_type="evidence",
+        created_by="student",
+    ).insert()
+    local = await retrieve()
+    assert local["web_fallback_status"] == "local_evidence"
+    assert [citation["resource_id"] for citation in local["citations"]] == [str(related.id)]
+    provider.assert_not_awaited()
+    await ResearchEvent(
+        project_id=project_id, room_id=room_id, event_type="retrieval_requested", event_domain="rag",
+        actor_type="ai_tutor", payload={"web_fallback_status": "succeeded"},
+    ).insert()
+    await ResearchEvent(
+        project_id=project_id, room_id=room_id, event_type="retrieval_requested", event_domain="rag",
+        actor_type="ai_assistant", payload={"private": True, "web_fallback_status": "failed"},
+    ).insert()
+    summary = await research_event_service.get_project_health_snapshot(project_id)
+    assert summary["latest_group_web_fallback"]["status"] == "local_evidence"
+
+
+def test_local_evidence_requires_a_relevant_source_with_content():
+    query = "please find research about diffraction"
+    chunk = {"type": "resource", "citation_source": "qdrant", "content": "Only research about grammar."}
+    assert not rag_service._supports_current_query({**chunk, "score": 0.24}, query)
+    assert rag_service._supports_current_query({**chunk, "content": "Diffraction occurs at apertures.", "score": 0.3}, query)
+    assert rag_service._supports_current_query({**chunk, "score": 0.87}, query)
+    assert not rag_service._supports_current_query({**chunk, "score": 0.95, "content": " "}, query)
+    assert not rag_service._supports_current_query({**chunk, "score": 0.95, "type": "wiki", "item_type": "task_brief"}, query)
+    assert not rag_service._supports_current_query({"type": "chat", "content": query}, query)
+
+
+@pytest.mark.parametrize("event_type", ["retrieval_requested", "web_search_requested"])
+async def test_ai_fallback_events_cannot_be_submitted_as_browser_telemetry(monkeypatch, event_type):
+    app = FastAPI()
+    app.include_router(analytics.router)
+    app.dependency_overrides[analytics.get_current_user] = lambda: SimpleNamespace(id="student", role="student")
+    monkeypatch.setattr(analytics, "ensure_project_id_access", AsyncMock())
+    record = AsyncMock()
+    monkeypatch.setattr(analytics.research_event_service, "record_batch_events", record)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(f"{analytics.router.prefix}/research-events/batch", json={"events": [{
+            "project_id": "group", "event_domain": "rag", "event_type": event_type, "actor_type": "ai_assistant",
+            "event_time": datetime.now(timezone.utc).isoformat(), "payload": {"web_fallback_status": "succeeded"},
+        }]})
+    assert resp.status_code == 403
+    record.assert_not_awaited()
 
 
 @pytest.mark.parametrize("params", [{"attachment_ids": ["attachment"]}, {"selected_text": "private excerpt"}, {"use_rag": False}])

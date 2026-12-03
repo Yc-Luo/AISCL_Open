@@ -858,11 +858,7 @@ async def chat_stream(
                     "status",
                     {
                         "step": "retrieval_done",
-                        "message": (
-                            "已找到可引用来源，正在组织学习支持回应。"
-                            if context and context.get("citations")
-                            else "未找到可引用来源，正在基于任务说明和协作记录回应。"
-                        ),
+                        "message": rag_service.retrieval_summary(context),
                         "citation_count": len(context.get("citations", [])) if context else 0,
                     },
                 )

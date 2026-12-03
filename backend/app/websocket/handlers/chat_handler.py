@@ -37,6 +37,17 @@ GENERAL_AI_MENTIONS = {
     "@智能体",
     "@智能导师",
 }
+AI_SEARCH_MENTION = re.compile(
+    r"(?<![a-z0-9._%+-])[@＠](?:"
+    + "|".join(re.escape(name[1:]) for name in sorted(GENERAL_AI_MENTIONS, key=lambda name: (-len(name), name)))
+    + r")(?![a-z0-9_])(?:[ \t]*[:：,，])?",
+    re.IGNORECASE,
+)
+
+
+def _group_web_query(content: str) -> str | None:
+    return " ".join(AI_SEARCH_MENTION.sub(" ", content).split()) or None
+
 
 def _utc_iso_timestamp() -> str:
     """Return an ISO timestamp that browsers unambiguously parse as UTC."""
@@ -660,6 +671,7 @@ async def _process_ai_reply(
             "project_id": project_id,
             "room_id": room_id,
             "group_id": room_id,
+            "current_chat_message_id": current_message_id,
             "source_actor_type": "ai_assistant",
             "current_stage": current_stage,
             "project_task_context": project_task_context,
@@ -1332,7 +1344,7 @@ async def handle_chat_op(sio, sid, data, user_id):
                 
             if is_ai_mentioned:
                 routing_context = _extract_routing_context(project, content) if project else {}
-                routing_context["web_query"] = content if not file_info else None
+                routing_context["web_query"] = _group_web_query(content) if not file_info else None
                 # Trigger AI response in background
                 # Use project_id as session_id to maintain context
                 asyncio.create_task(

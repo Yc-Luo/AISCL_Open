@@ -317,6 +317,7 @@ class AgentService:
                 source_types=rag_plan.get("source_types"),
                 wiki_item_types=rag_plan.get("wiki_item_types"),
                 web_query=context.get("web_query") if context else None,
+                current_chat_message_id=context.get("current_chat_message_id") if context else None,
             )
         
         merged_context = {
@@ -493,14 +494,11 @@ class AgentService:
                     source_types=rag_plan.get("source_types"),
                     wiki_item_types=rag_plan.get("wiki_item_types"),
                     web_query=context.get("web_query"),
+                    current_chat_message_id=context.get("current_chat_message_id"),
                 )
                 yield {
                     "type": "retrieval_step",
-                    "message": (
-                        "已找到可引用的项目资料或知识卡片。"
-                        if rag_results.get("citations")
-                        else "项目资料暂未命中，本轮不会假设资源库或 Wiki 已有内容。"
-                    ),
+                    "message": rag_service.retrieval_summary(rag_results),
                 }
             except Exception as exc:
                 rag_results = {"content": "", "citations": []}

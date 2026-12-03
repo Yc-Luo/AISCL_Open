@@ -10,6 +10,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from app.core.config import settings
+from app.core.schemas.research_events import WEB_FALLBACK_ATTEMPTED
 from app.repositories.chat_log import ChatLog
 from app.repositories.document import Document
 from app.repositories.project import Project
@@ -17,7 +18,7 @@ from app.repositories.resource import Resource
 from app.services.embedding_service import embedding_service
 from app.services.research_event_service import research_event_service
 from app.services.vector_store_service import vector_store_service
-from app.services.web_search_service import web_search_service
+from app.services.web_search_service import WebFallbackResult, web_search_service
 from app.services.wiki_service import wiki_service
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,8 @@ class RAGService:
     REALTIME_WEIGHT = 0.5
     WIKI_MAX_RESULTS = 3
     VECTOR_MAX_RESULTS = 4
+    # Use high-similarity cosine hits as a relevance signal, not proof of source quality.
+    STRONG_VECTOR_MATCH = 0.75
 
     @staticmethod
     async def process_resource(
@@ -224,28 +227,34 @@ class RAGService:
         wiki_item_types: Optional[List[str]] = None,
         record_event: bool = True,
         web_query: Optional[str] = None,
+        current_chat_message_id: Optional[str] = None,
     ) -> dict:
         """Retrieve context using Wiki-first lightweight retrieval."""
         if max_results <= 0:
             return {"content": "", "citations": []}
 
+        retrieval_query = web_query or query
         wiki_limit = min(RAGService.WIKI_MAX_RESULTS, max_results)
         remaining_limit = max(0, max_results - wiki_limit)
         sliding_limit = max(1, int(remaining_limit * RAGService.SLIDING_WINDOW_WEIGHT)) if remaining_limit else 0
         realtime_limit = max(0, remaining_limit - sliding_limit)
 
-        vector_results = await RAGService._vector_retrieve(
-            project_id,
-            query,
-            min(RAGService.VECTOR_MAX_RESULTS, max_results),
-            group_id=group_id,
-            stage_id=stage_id,
-            source_types=source_types,
-            wiki_item_types=wiki_item_types,
-        )
+        try:
+            vector_results = await RAGService._vector_retrieve(
+                project_id,
+                retrieval_query,
+                min(RAGService.VECTOR_MAX_RESULTS, max_results),
+                group_id=group_id,
+                stage_id=stage_id,
+                source_types=source_types,
+                wiki_item_types=wiki_item_types,
+            )
+        except Exception as exc:
+            logger.warning("Vector retrieval unavailable: %s", type(exc).__name__)
+            vector_results = []
         wiki_results = await RAGService._wiki_retrieve(
             project_id,
-            query,
+            retrieval_query,
             wiki_limit,
             group_id=group_id,
             stage_id=stage_id,
@@ -253,13 +262,14 @@ class RAGService:
         )
         sliding_results = await RAGService._sliding_window_retrieve(
             project_id,
-            query,
+            retrieval_query,
             sliding_limit,
         )
         realtime_results = await RAGService._realtime_retrieve(
             project_id,
-            query,
+            retrieval_query,
             realtime_limit,
+            exclude_message_id=current_chat_message_id,
         )
 
         all_results = vector_results + wiki_results + sliding_results + realtime_results
@@ -273,26 +283,33 @@ class RAGService:
                 unique_results.append(res)
                 seen_ids.add(key)
 
-        final_results = unique_results[:max_results]
-        web_results: List[dict] = []
-        if (
-            web_query
-            and not final_results
-            and (not source_types or set(source_types).issubset({"wiki", "resource"}))
-        ):
-            try:
-                web_results = await web_search_service.search_for_project_fallback(
+        web_fallback = WebFallbackResult("not_requested")
+        background = []
+        citation_results = unique_results[:max_results]
+        if web_query:
+            local_evidence, candidate_background = [], []
+            for result in unique_results:
+                if RAGService._supports_current_query(result, retrieval_query):
+                    local_evidence.append(result)
+                else:
+                    candidate_background.append(result)
+
+            if local_evidence:
+                web_fallback = WebFallbackResult("local_evidence")
+            elif source_types and not set(source_types).issubset({"wiki", "resource"}):
+                web_fallback = WebFallbackResult("role_restricted")
+            else:
+                web_fallback = await web_search_service.search_for_project_fallback(
                     project_id, web_query, max_results=max_results,
                 )
-                final_results = web_results[:max_results]
-            except Exception as exc:
-                logger.warning("Web search fallback failed: %s", type(exc).__name__)
+            citation_results = (local_evidence or web_fallback.results)[:max_results]
+            background = candidate_background[:max_results - len(citation_results)]
 
         if record_event:
             await RAGService._record_retrieval_event(
                 project_id=project_id,
                 query=query,
-                results=final_results,
+                results=citation_results,
                 group_id=group_id,
                 stage_id=stage_id,
                 user_id=user_id,
@@ -301,11 +318,16 @@ class RAGService:
                 experiment_version_id=experiment_version_id,
                 source_types=source_types,
                 wiki_item_types=wiki_item_types,
-                web_fallback_used=bool(web_results),
+                web_fallback=web_fallback,
+                background_count=len(background),
             )
 
         return {
-            "content": "\n\n".join([RAGService._format_context_block(r) for r in final_results]),
+            "content": "\n\n".join(
+                [RAGService._format_context_block(r) for r in citation_results]
+                + [f"[协作背景，勿作本轮证据] {RAGService._format_context_block(r)}" for r in background]
+            ),
+            "web_fallback_status": web_fallback.status,
             "citations": [
                 {
                     "resource_id": r["id"],
@@ -318,9 +340,42 @@ class RAGService:
                     "url": r.get("url"),
                     "provider": r.get("provider"),
                 }
-                for r in final_results
+                for r in citation_results
             ],
         }
+
+    @staticmethod
+    def _supports_current_query(result: dict, query: str) -> bool:
+        if (
+            not (result.get("content") or "").strip()
+            or result.get("source_type") in {"teacher_brief", "chat", "ai", "system"}
+            or result.get("item_type") in {"task_brief", "stage_summary"}
+        ):
+            return False
+        source_kind = result.get("type")
+        if result.get("citation_source") == "qdrant" and source_kind in {"resource", "wiki"}:
+            score = result.get("score")
+            return (
+                type(score) in (int, float) and score >= RAGService.STRONG_VECTOR_MATCH
+            ) or wiki_service.matches_query(f"{result.get('title') or ''} {result['content']}", query)
+        if source_kind == "wiki":
+            return result.get("matched") is True and wiki_service.matches_query(
+                f"{result.get('title') or ''} {result['content']}", query,
+            )
+        return source_kind == "document"
+
+    @staticmethod
+    def retrieval_summary(context: dict | None) -> str:
+        context = context or {}
+        messages = {
+            "succeeded": "项目内未找到可用依据，已补充网页来源，引用前仍需核验。",
+            "no_results": "已尝试补充网页资料，但未找到可用来源。",
+            "failed": "网页检索暂未成功，本轮不会把未核实的网页当作依据。",
+            "provider_unavailable": "网页检索服务暂不可用。",
+        }
+        return messages.get(context.get("web_fallback_status")) or (
+            "已找到可引用的项目资料或知识卡片。" if context.get("citations") else "项目内未找到可用引用来源。"
+        )
 
     @staticmethod
     def _format_context_block(result: dict) -> str:
@@ -349,7 +404,8 @@ class RAGService:
         experiment_version_id: Optional[str],
         source_types: Optional[List[str]],
         wiki_item_types: Optional[List[str]],
-        web_fallback_used: bool = False,
+        web_fallback: WebFallbackResult,
+        background_count: int,
     ) -> None:
         """Record a lightweight retrieval event for later RAG trace analysis."""
         try:
@@ -392,7 +448,9 @@ class RAGService:
                                 result for result in results
                                 if result.get("type") == "web"
                             ]),
-                            "web_fallback_used": web_fallback_used,
+                            "web_fallback_used": web_fallback.status == "succeeded",
+                            "web_fallback_status": web_fallback.status,
+                            "background_result_count": background_count,
                             "source_types_filter": source_types or [],
                             "wiki_item_types_filter": wiki_item_types or [],
                         },
@@ -403,7 +461,8 @@ class RAGService:
                         "event_domain": "rag",
                         "event_type": "web_search_requested",
                         "payload": {
-                            "query_length": len(query or ""),
+                            "query_length": web_fallback.query_length,
+                            "web_fallback_status": web_fallback.status,
                             "result_count": len([result for result in results if result.get("type") == "web"]),
                             "citation_titles": [
                                 result.get("title") for result in results if result.get("type") == "web"
@@ -413,7 +472,7 @@ class RAGService:
                             ],
                         },
                     }
-                ] if web_fallback_used else []) + ([
+                ] if web_fallback.status in WEB_FALLBACK_ATTEMPTED else []) + ([
                     {
                         **base_event,
                         "event_domain": "rag",
@@ -534,6 +593,7 @@ class RAGService:
                 "source_type": item.get("source_type"),
                 "content": (item.get("summary") or item.get("content") or "")[:800],
                 "score": item.get("score", 0.9),
+                "matched": item.get("matched", False),
             }
             for item in results
         ]
@@ -546,6 +606,7 @@ class RAGService:
         results = []
         docs = await Document.find({
             "project_id": project_id,
+            "is_archived": {"$ne": True},
             "$or": [{"scope": "shared"}, {"scope": {"$exists": False}}],
         }).sort("-updated_at").limit(limit).to_list()
 
@@ -560,7 +621,9 @@ class RAGService:
         return results
 
     @staticmethod
-    async def _realtime_retrieve(project_id: str, query: str, limit: int) -> List[dict]:
+    async def _realtime_retrieve(
+        project_id: str, query: str, limit: int, *, exclude_message_id: str | None = None,
+    ) -> List[dict]:
         """Retrieve recent chat context."""
         if limit <= 0:
             return []
@@ -569,8 +632,12 @@ class RAGService:
             ChatLog.project_id == project_id
         ).sort("-created_at").limit(limit * 2).to_list()
 
+        normalized = " ".join(query.lower().split())
         for chat in chats:
-            if query.lower() in chat.content.lower():
+            if exclude_message_id and str(chat.id) == exclude_message_id:
+                continue
+            content = " ".join(chat.content.lower().split())
+            if normalized and normalized != content and normalized in content:
                 results.append({
                     "id": str(chat.id),
                     "type": "chat",

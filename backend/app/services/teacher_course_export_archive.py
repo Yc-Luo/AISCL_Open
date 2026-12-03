@@ -17,6 +17,7 @@ from bs4 import BeautifulSoup
 from app.core.datetime_utils import CHINA_TZ, ensure_aware_utc, utc_isoformat
 from app.core.db.mongodb import mongodb
 from app.core.schemas.learning_design import DEFAULT_STAGE_NAMES
+from app.core.schemas.research_events import AI_RETRIEVAL_EVENTS, LEARNER_WEB_EVENTS, WEB_FALLBACK_STATUSES
 from app.repositories.chat_log import ChatLog
 from app.repositories.collaboration_snapshot import CollaborationSnapshot
 from app.repositories.course import Course
@@ -24,7 +25,6 @@ from app.repositories.document import Document, DocumentVersion
 from app.repositories.inquiry_snapshot import InquirySnapshot
 from app.repositories.project import Project
 from app.repositories.research_event import ResearchEvent
-from app.core.schemas.research_events import LEARNER_WEB_EVENTS
 from app.repositories.resource import Resource
 from app.repositories.task import Task
 from app.repositories.task_submission_artifact import TaskSubmissionArtifact
@@ -91,7 +91,7 @@ SCHEMAS = {
     "submissions": "case_id object_id actor_id occurred_at title release_id status note linked_object_ids reference_only",
     "submission_files": "case_id object_id task_id actor_id occurred_at filename mime_type size artifact_type archive_path",
     "resources": "case_id object_id actor_id occurred_at filename mime_type size archive_path",
-    "event_sequence": "case_id sequence_index event_id event_source event_domain event_type actor_id actor_type occurred_at stage_id stage_label_zh experiment_version_id object_id search_id source_id result_rank result_count query_length revision_id snapshot_version change_index",
+    "event_sequence": "case_id sequence_index event_id event_source event_domain event_type actor_id actor_type occurred_at stage_id stage_label_zh experiment_version_id object_id search_id source_id result_rank result_count query_length revision_id snapshot_version change_index web_fallback_status",
     "document_update_operations": "case_id operation_id object_id actor_id occurred_at operation_type payload_size",
     "stage_summary": "case_id stage_id stage_label_zh events public_messages unique_student_actors",
     "group_counts": "case_id student_count " + " ".join(COUNTS.values()),
@@ -582,11 +582,15 @@ async def _research(tables, project_id, case, actor, bounds, stage_id, shared_id
             **_public("payload"),
             **_dated("event_time", bounds),
             **_staged("stage_id", stage_id),
-            "$or": branches,
+            "$or": [*branches, {
+                "event_domain": "rag", "event_type": {"$in": sorted(AI_RETRIEVAL_EVENTS)},
+                "actor_type": "ai_assistant", "room_id": f"project:{project_id}",
+                "payload.web_fallback_status": {"$in": list(WEB_FALLBACK_STATUSES)},
+            }],
         },
         "event_time event_type event_domain actor_type user_id stage_id experiment_version_id "
         "payload.document_id payload.wiki_item_id payload.task_id payload.search_id payload.source_id "
-        "payload.result_rank payload.result_count payload.query_length "
+        "payload.result_rank payload.result_count payload.query_length payload.web_fallback_status "
         "payload.node_id payload.edge_id payload.card_id payload.target_id",
     )
     events = [confirmed_inquiry_event(change) for change in tables["inquiry_changes"]]
@@ -641,6 +645,14 @@ async def _research(tables, project_id, case, actor, bounds, stage_id, shared_id
                 "result_rank": payload.get("result_rank"),
                 "result_count": payload.get("result_count"),
                 "query_length": payload.get("query_length"),
+            }
+        elif item["event_domain"] == "rag" and event_type in AI_RETRIEVAL_EVENTS:
+            fallback_status = payload.get("web_fallback_status")
+            if not isinstance(fallback_status, str) or fallback_status not in WEB_FALLBACK_STATUSES:
+                continue
+            search_fields = {
+                "web_fallback_status": fallback_status,
+                **{key: payload[key] for key in ("result_count", "query_length") if type(payload.get(key)) is int},
             }
         events.append(
             {
@@ -1071,6 +1083,12 @@ def write_teacher_export(
                 "learner_web_search via search_id (the search event_id). source_id joins saved webpages "
                 "in knowledge.csv when the card is in the export window. Filters may exclude parent rows. "
                 "Opening indicates a click, not a completed read. The query text is not collected."
+            )
+            manifest["ai_web_fallback"] = (
+                "Public group AI only, separate from learner web search. retrieval_requested records "
+                "the decision; web_search_requested records an actual provider request including no-results "
+                "and failure. Group AI web decisions are available only when logged with web_fallback_status. "
+                "Private tutor events, raw queries and provider errors are not exported."
             )
             manifest["document_update_operations"] = (
                 "Persisted Yjs protocol updates (update and sync-step-2), not text, keystrokes, or semantic "

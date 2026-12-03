@@ -133,6 +133,7 @@ export interface ResearchProjectHealth {
   has_stage_events: boolean
   has_rule_accept_events: boolean
   last_event_time?: string | null
+  latest_group_web_fallback?: { status: string; event_time: string } | null
   event_domain_counts: Record<string, number>
   key_event_counts: Record<string, number>
 }
