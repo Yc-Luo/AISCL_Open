@@ -22,6 +22,8 @@ class Course(Document):
     ai_settings: Optional[CourseAISettings] = None
     web_search_policy: CourseWebSearchPolicy = Field(default_factory=CourseWebSearchPolicy)
     learning_design: Optional[DesignSnapshot] = None
+    learning_design_published_at: Optional[datetime] = None
+    learning_design_restored_from: Optional[str] = None
     experiment_template_key: Optional[str] = None
     experiment_template_label: Optional[str] = None
     experiment_template_release_id: Optional[str] = None

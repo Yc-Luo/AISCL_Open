@@ -19,6 +19,7 @@ with patch.object(Minio, "bucket_exists", return_value=True):
 
 from app.core.schemas.learning_design import DesignSnapshot, LearningDesign
 from app.repositories.course import Course
+from app.repositories.course_design_revision import CourseDesignRevision
 from app.repositories.project import Project
 from app.repositories.system_config import SystemConfig
 from app.repositories.teacher_model_connection import TeacherModelConnection
@@ -105,7 +106,7 @@ async def mongo_db():
     mongo = AsyncIOMotorClient(uri, serverSelectionTimeoutMS=3000)
     db = mongo[f"course_models_test_{uuid4().hex}"]
     try:
-        await init_beanie(database=db, document_models=[Course, Project, SystemConfig, TeacherModelConnection, User])
+        await init_beanie(database=db, document_models=[Course, CourseDesignRevision, Project, SystemConfig, TeacherModelConnection, User])
         yield db
     finally:
         await mongo.drop_database(db.name)
@@ -252,6 +253,11 @@ async def test_saved_snapshot_is_id_only_and_revalidates_revoked_bindings(setup)
     assert replacement.status_code == 200
     assert replacement.json()["design"]["model_assignments"] is None
     assert (await Project.get(group.id)).experiment_version["learning_design"] == snapshot
+    assert (await client.post(
+        f"{url}/revisions/{snapshot['revision']}/restore",
+        params={"expected_revision": replacement.json()["design"]["revision"]},
+    )).status_code == 422
+    assert (await client.get(url)).json() == replacement.json()
 
 
 async def test_runtime_rechecks_current_owner_and_dedicated_pool(setup):

@@ -1,5 +1,6 @@
 """Course learning design validation, persistence, and public projection."""
 
+import asyncio
 import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -18,7 +19,9 @@ with patch.object(Minio, "bucket_exists", return_value=True):
 
 from app.core.schemas.learning_design import DesignSnapshot, LearningDesign
 from app.repositories.course import Course
+from app.repositories.course_design_revision import CourseDesignRevision
 from app.repositories.project import Project
+from app.services.course_learning_design_history import publish_design
 
 
 ROLE_IDS = [
@@ -182,6 +185,9 @@ def test_course_design_requires_owner_teacher_or_admin(api, role, user_id):
     assert client.get(url).status_code == 403
     assert client.put(url, json=DESIGN).status_code == 403
     assert client.post(f"{url}/projects/{PydanticObjectId()}").status_code == 403
+    assert client.get(f"{url}/revisions").status_code == 403
+    assert client.get(f"{url}/groups").status_code == 403
+    assert client.post(f"{url}/revisions/unknown/restore?expected_revision=").status_code == 403
 
 
 @pytest.fixture
@@ -192,7 +198,7 @@ async def mongo_db():
     mongo = AsyncIOMotorClient(uri, serverSelectionTimeoutMS=3000)
     db = mongo[f"course_design_test_{uuid4().hex}"]
     try:
-        await init_beanie(database=db, document_models=[Course, Project])
+        await init_beanie(database=db, document_models=[Course, CourseDesignRevision, Project])
         yield db
     finally:
         await mongo.drop_database(db.name)
@@ -292,6 +298,7 @@ async def test_snapshot_lifecycle_and_public_projection(mongo_db):
         assert created.status_code == 201, created.text
         created_version = (await Project.get(created.json()["id"])).experiment_version
         assert created_version["learning_design"] == snapshot
+        assert created_version["learning_design_applications"][0]["source"] == "inherited"
         assert created_version["stage_sequence"] == STAGE_IDS
         assert created_version["current_stage"] == STAGE_IDS[0]
         assert created_version["ai_scaffold_mode"] == "single_agent"
@@ -309,6 +316,9 @@ async def test_snapshot_lifecycle_and_public_projection(mongo_db):
         assert applied.json() == {"project_id": str(target.id), "revision": snapshot["revision"]}
         target_version = (await Project.get(target.id)).experiment_version
         assert target_version.pop("learning_design") == snapshot
+        recorded = target_version.pop("learning_design_applications")
+        assert len(recorded) == 1 and recorded[0]["revision"] == snapshot["revision"]
+        assert recorded[0]["source"] == "applied" and recorded[0]["actor_id"] == "admin"
         assert target_version.pop("updated_at")
         assert target_version == previous
         for group in (archived, template, outside):
@@ -351,6 +361,70 @@ async def test_snapshot_lifecycle_and_public_projection(mongo_db):
         default_version = (await Project.get(defaults_only.json()["id"])).experiment_version
         assert default_version["learning_design"] == other_design.json()["design"]
         assert default_version["stage_sequence"] == [] and default_version["current_stage"] is None
+
+
+async def test_version_compare_restore_and_explicit_application(mongo_db):
+    course = await Course(name="Design", teacher_id="teacher", semester="2026", invite_code="DESIGN").insert()
+    other_course = await Course(name="Other", teacher_id="teacher", semester="2026", invite_code="OTHER").insert()
+    first = await Project(name="First group", owner_id="student", course_id=str(course.id)).insert()
+    second = await Project(name="Second group", owner_id="student", course_id=str(course.id)).insert()
+    await Project(name="Hidden group", owner_id="student", course_id=str(course.id), is_archived=True).insert()
+    await Project(name="Other group", owner_id="student", course_id=str(other_course.id)).insert()
+    root = f"/api/v1/courses/{course.id}/learning-design"
+    first_apply = f"{root}/projects/{first.id}"
+    async with AsyncClient(transport=ASGITransport(app=make_app(SimpleNamespace(id="teacher", role="teacher"))),
+                           base_url="http://test") as client:
+        assert (await client.get(f"{root}/revisions")).json() == {"revisions": [], "next_skip": None}
+        initial = (await client.put(root, params={"expected_revision": ""}, json=DESIGN)).json()["design"]
+        rev1 = initial["revision"]
+        assert (await client.put(root, params={"expected_revision": ""}, json=DESIGN)).status_code == 409
+        assert (await client.post(first_apply, params={"expected_revision": rev1})).status_code == 200
+        assert (await client.post(first_apply, params={"expected_revision": rev1})).status_code == 200
+        next_design = {**DESIGN, "orchestration_mode": "single", "roles": []}
+        revision2 = (await client.put(root, params={"expected_revision": rev1}, json=next_design)).json()["design"]["revision"]
+        assert (await client.post(first_apply, params={"expected_revision": rev1})).status_code == 409
+        info = (await client.get(f"{root}/revisions")).json()["revisions"]
+        assert [row["revision"] for row in info] == [revision2, rev1]
+        assert all(row["published_at"].endswith("Z") for row in info)
+        assert "private teacher prompt" not in str(info)
+        assert (await client.get(f"{root}/revisions/{rev1}")).json() == {"design": initial}
+        foreign = f"/api/v1/courses/{other_course.id}/learning-design/revisions/{rev1}"
+        assert (await client.get(foreign)).status_code == 404
+        restore = f"{root}/revisions/{rev1}/restore"
+        assert (await client.post(restore, params={"expected_revision": rev1})).status_code == 409
+        restored = await client.post(restore, params={"expected_revision": revision2})
+        assert restored.status_code == 200, restored.text
+        fresh = restored.json()["design"]
+        assert fresh["revision"] not in {rev1, revision2}
+        assert fresh == initial | {"revision": fresh["revision"]}
+        assert (await client.get(f"{root}/revisions")).json()["revisions"][0]["restored_from"] == rev1
+        states = (await client.get(f"{root}/groups")).json()["groups"]
+        assert [row["id"] for row in states] == [str(first.id), str(second.id)]
+        assert states[0]["revision"] == rev1 and states[0]["effective_at"].endswith("Z")
+        assert states[1]["revision"] is None and states[1]["effective_at"] is None
+        first_version = (await Project.get(first.id)).experiment_version
+        assert len(first_version["learning_design_applications"]) == 1
+        assert first_version["learning_design"] == initial
+        assert (await client.post(first_apply, params={"expected_revision": fresh["revision"]})).status_code == 200
+        entries = (await Project.get(first.id)).experiment_version["learning_design_applications"]
+        assert [(entry["previous_revision"], entry["revision"]) for entry in entries] == [
+            (None, rev1), (rev1, fresh["revision"]),
+        ]
+        assert (await Project.get(second.id)).experiment_version is None
+
+
+async def test_concurrent_publish_archives_once_and_never_lists_a_losing_draft(mongo_db):
+    initial = DesignSnapshot.from_design(LearningDesign.model_validate(DESIGN))
+    course = await Course(name="Design", teacher_id="teacher", semester="2026", invite_code="CAS",
+                          learning_design=initial).insert()
+    a, b = await Course.get(course.id), await Course.get(course.id)
+    drafts = [DesignSnapshot.from_design(LearningDesign.model_validate(DESIGN)) for _ in range(2)]
+    results = await asyncio.gather(publish_design(a, drafts[0]), publish_design(b, drafts[1]))
+    assert sorted(results) == [False, True]
+    archive = await CourseDesignRevision.find({"course_id": str(course.id)}).to_list()
+    assert [row.design.revision for row in archive] == [initial.revision]
+    assert archive[0].published_at is None
+    assert (await Course.get(course.id)).learning_design.revision == drafts[results.index(True)].revision
 
 
 async def test_custom_role_changes_require_explicit_reapply_to_each_group(mongo_db):

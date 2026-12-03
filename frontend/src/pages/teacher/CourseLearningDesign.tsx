@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useId, useState, type FormEvent } from 'react'
+import { isAxiosError } from 'axios'
 import { ChevronDown, Plus, RotateCcw, Save, Trash2, Users } from 'lucide-react'
 import { Button } from '../../components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from '../../components/ui/dialog'
-import { courseService, type BuiltinLearningDesignRole, type BuiltinRoleId, type CustomLearningDesignRole, type DesignSnapshot, type LearningDesign, type LearningDesignModelAssignments, type LearningDesignModelOption, type LearningDesignRole, type StageItem } from '../../services/api/course'
-import { projectService } from '../../services/api/project'
+import { courseService, type BuiltinLearningDesignRole, type BuiltinRoleId, type CustomLearningDesignRole, type DesignSnapshot, type LearningDesign, type LearningDesignGroup, type LearningDesignModelAssignments, type LearningDesignModelOption, type LearningDesignRole, type StageItem } from '../../services/api/course'
+import CourseDesignHistory, { designTimestamp } from './CourseDesignHistory'
 import TeacherModelConnections from './TeacherModelConnections'
 
 const roles: { id: BuiltinRoleId; label: string; example: string }[] = [
@@ -237,13 +238,14 @@ function DesignEditor({ courseId }: { courseId: string }) {
         roles: draft.roles.map(role => isCustomRole(role) ? { ...role, name: role.name.trim() } : role),
         stages: draft.stages.filter(stage => stage.name !== '' || stage.activity_guidance !== ''),
         ...(modelIds.length || savedModelIds.length ? { model_assignments: draft.model_assignments } : {}),
-      })
+      }, saved?.revision ?? null)
       if (!design) throw new Error('Missing saved learning design')
       setSaved(design)
       setDraft(editorValues(design))
       setNotice({ message: '班级学习设计已保存，现有小组未更改。' })
-    } catch {
-      setNotice({ error: true, message: '未能确认保存学习设计，请重试。' })
+    } catch (error) {
+      const changed = isAxiosError(error) && error.response?.status === 409
+      setNotice({ error: true, message: changed ? '班级方案已在其他位置修改，请重新加载后再编辑。' : '未能确认保存学习设计，请重试。' })
     } finally {
       setSaving(false)
     }
@@ -403,7 +405,15 @@ function DesignEditor({ courseId }: { courseId: string }) {
       {!hasEnabledRole && <p role="alert" className="text-sm text-red-700">请至少启用一个 AI 角色。</p>}
       <div className="flex flex-wrap items-center gap-2">
         <Button type="submit" form={formId} size="sm" className="gap-1.5" disabled={!canSave}><Save size={15} aria-hidden="true" />{saving ? '正在保存…' : '保存学习设计'}</Button>
-        <ApplyDesign courseId={courseId} enabled={!!saved && !dirty && !saving && modelsValid} onApplied={setNotice} />
+        <ApplyDesign courseId={courseId} revision={saved?.revision ?? ''} enabled={!!saved && !dirty && !saving && modelsValid} onApplied={setNotice} />
+        {saved && <CourseDesignHistory key={saved.revision} courseId={courseId} current={saved} dirty={dirty || saving}
+          modeName={mode => modes[mode]} roleName={role => isCustomRole(role) ? role.name : roles.find(item => item.id === role.id)?.label ?? role.id}
+          modelName={id => !id ? '沿用平台模型设置' : (catalog.status === 'ready' ? catalog.models.find(model => model.id === id)?.name : undefined) ?? `原模型（${id}）`}
+          onRestored={design => {
+            setSaved(design)
+            setDraft(editorValues(design))
+            setNotice({ message: '历史方案已恢复为新班级版本，现有小组未更改。' })
+          }} />}
         <span className="text-sm text-slate-600">{dirty ? '有未保存的修改' : !saved ? '尚未保存' : '已保存'}</span>
       </div>
       {notice && <p role={notice.error ? 'alert' : 'status'} className={`break-words text-sm ${notice.error ? 'text-red-700' : 'text-emerald-700'}`}>{notice.message}</p>}
@@ -411,7 +421,9 @@ function DesignEditor({ courseId }: { courseId: string }) {
   )
 }
 
-function ApplyDesign({ courseId, enabled, onApplied }: { courseId: string; enabled: boolean; onApplied: (notice: Notice) => void }) {
+function ApplyDesign({ courseId, revision, enabled, onApplied }: {
+  courseId: string; revision: string; enabled: boolean; onApplied: (notice: Notice) => void
+}) {
   const [open, setOpen] = useState(false)
   const [applying, setApplying] = useState(false)
 
@@ -420,21 +432,22 @@ function ApplyDesign({ courseId, enabled, onApplied }: { courseId: string; enabl
       <DialogTrigger asChild>
         <Button type="button" size="sm" variant="outline" className="gap-1.5" disabled={!enabled}><Users size={15} aria-hidden="true" />应用到小组</Button>
       </DialogTrigger>
-      {open && <ApplyDesignDialog courseId={courseId} enabled={enabled} applying={applying} setApplying={setApplying}
+      {open && <ApplyDesignDialog courseId={courseId} revision={revision} enabled={enabled} applying={applying} setApplying={setApplying}
         onCancel={() => setOpen(false)} onApplied={message => { setOpen(false); onApplied({ message }) }} />}
     </Dialog>
   )
 }
 
-function ApplyDesignDialog({ courseId, enabled, applying, setApplying, onCancel, onApplied }: {
+function ApplyDesignDialog({ courseId, revision, enabled, applying, setApplying, onCancel, onApplied }: {
   courseId: string
+  revision: string
   enabled: boolean
   applying: boolean
   setApplying: (value: boolean) => void
   onCancel: () => void
   onApplied: (message: string) => void
 }) {
-  const [groups, setGroups] = useState<{ id: string; name: string }[]>([])
+  const [groups, setGroups] = useState<LearningDesignGroup[]>([])
   const [projectId, setProjectId] = useState('')
   const [skip, setSkip] = useState(0)
   const [nextSkip, setNextSkip] = useState<number | null>(null)
@@ -446,12 +459,10 @@ function ApplyDesignDialog({ courseId, enabled, applying, setApplying, onCancel,
 
   useEffect(() => {
     let active = true
-    projectService.getProjects(false, skip).then(({ projects, total }) => {
+    courseService.listLearningDesignGroups(courseId, skip).then(({ groups: matches, next_skip }) => {
       if (!active) return
-      const matches = projects.filter(project => project.course_id === courseId && !project.is_archived && !project.is_template)
       setGroups(current => [...current, ...matches.filter(project => !current.some(group => group.id === project.id))])
-      const offset = skip + projects.length
-      setNextSkip(projects.length && offset < total ? offset : null)
+      setNextSkip(next_skip)
       setLoading(false)
     }, () => {
       if (!active) return
@@ -467,8 +478,8 @@ function ApplyDesignDialog({ courseId, enabled, applying, setApplying, onCancel,
     setApplying(true)
     setApplyError(false)
     try {
-      const { revision } = await courseService.applyLearningDesign(courseId, selected.id)
-      onApplied(`已将学习设计应用到「${selected.name}」（版本：${revision}）。`)
+      const { revision: applied } = await courseService.applyLearningDesign(courseId, selected.id, revision)
+      onApplied(`已将学习设计应用到「${selected.name}」（版本：${applied}）。`)
     } catch {
       setApplyError(true)
     } finally {
@@ -479,7 +490,7 @@ function ApplyDesignDialog({ courseId, enabled, applying, setApplying, onCancel,
   return (
     <DialogContent className="max-h-[90vh] w-[calc(100%_-_2rem)] overflow-y-auto rounded-lg sm:rounded-lg">
       <DialogTitle className="pr-6">应用学习设计到小组</DialogTitle>
-      <DialogDescription>此操作会将最新已保存的班级学习设计应用到所选小组，替换该小组原有的学习设计。其他小组和其他设置不变。</DialogDescription>
+      <DialogDescription>将班级版本 {revision.slice(0, 8)} 应用到所选小组。其他小组和设置不变。</DialogDescription>
       <form onSubmit={confirm} className="min-w-0 space-y-3">
         <fieldset disabled={applying} className="min-w-0 space-y-2">
           <label className="block text-sm font-medium">本班小组
@@ -489,6 +500,9 @@ function ApplyDesignDialog({ courseId, enabled, applying, setApplying, onCancel,
               {groups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
             </select>
           </label>
+          {selected && <p className="text-sm text-slate-600">
+            {selected.revision ? `当前使用 ${selected.revision.slice(0, 8)} · ${selected.effective_at ? designTimestamp(selected.effective_at) : '生效时间未记录'}` : '该小组尚未应用班级学习设计。'}
+          </p>}
           {loading && <p role="status" className="text-sm text-slate-600">正在加载小组…</p>}
           {!loading && !loadError && !nextSkip && !groups.length && <p role="status" className="text-sm text-slate-600">本班暂无可应用的小组。</p>}
           {!loading && !loadError && nextSkip !== null && <Button type="button" variant="outline" size="sm" onClick={() => {

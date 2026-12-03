@@ -95,6 +95,20 @@ export interface DesignSnapshot extends LearningDesign {
     revision: string
 }
 
+export interface DesignRevisionInfo {
+    revision: string
+    published_at: string | null
+    restored_from: string | null
+    orchestration_mode: LearningDesign['orchestration_mode']
+}
+
+export interface LearningDesignGroup {
+    id: string
+    name: string
+    revision: string | null
+    effective_at: string | null
+}
+
 export interface Student {
     id: string
     username: string
@@ -193,13 +207,47 @@ export const courseService = {
         return response.data.models.map(({ id, name }) => ({ id, name }))
     },
 
-    saveLearningDesign: async (courseId: string, design: LearningDesign): Promise<DesignSnapshot | null> => {
-        const response = await api.put<{ design: DesignSnapshot | null }>(`/courses/${encodeURIComponent(courseId)}/learning-design`, design)
+    saveLearningDesign: async (courseId: string, design: LearningDesign, expectedRevision: string | null): Promise<DesignSnapshot | null> => {
+        const response = await api.put<{ design: DesignSnapshot | null }>(`/courses/${encodeURIComponent(courseId)}/learning-design`, design, {
+            params: { expected_revision: expectedRevision ?? '' },
+        })
         return response.data.design
     },
 
-    applyLearningDesign: async (courseId: string, projectId: string): Promise<{ project_id: string; revision: string }> => {
-        const response = await api.post<{ project_id: string; revision: string }>(`/courses/${encodeURIComponent(courseId)}/learning-design/projects/${encodeURIComponent(projectId)}`)
+    applyLearningDesign: async (courseId: string, projectId: string, expectedRevision: string): Promise<{ project_id: string; revision: string }> => {
+        const response = await api.post<{ project_id: string; revision: string }>(
+            `/courses/${encodeURIComponent(courseId)}/learning-design/projects/${encodeURIComponent(projectId)}`, undefined,
+            { params: { expected_revision: expectedRevision } },
+        )
+        return response.data
+    },
+
+    listLearningDesignRevisions: async (courseId: string, skip: number) => {
+        const response = await api.get<{ revisions: DesignRevisionInfo[]; next_skip: number | null }>(
+            `/courses/${encodeURIComponent(courseId)}/learning-design/revisions`, { params: { skip } },
+        )
+        return response.data
+    },
+
+    getLearningDesignRevision: async (courseId: string, revision: string) => {
+        const response = await api.get<{ design: DesignSnapshot }>(
+            `/courses/${encodeURIComponent(courseId)}/learning-design/revisions/${encodeURIComponent(revision)}`,
+        )
+        return response.data.design
+    },
+
+    restoreLearningDesignRevision: async (courseId: string, revision: string, expectedRevision: string) => {
+        const response = await api.post<{ design: DesignSnapshot }>(
+            `/courses/${encodeURIComponent(courseId)}/learning-design/revisions/${encodeURIComponent(revision)}/restore`,
+            undefined, { params: { expected_revision: expectedRevision } },
+        )
+        return response.data.design
+    },
+
+    listLearningDesignGroups: async (courseId: string, skip: number) => {
+        const response = await api.get<{ groups: LearningDesignGroup[]; next_skip: number | null }>(
+            `/courses/${encodeURIComponent(courseId)}/learning-design/groups`, { params: { skip } },
+        )
         return response.data
     },
 

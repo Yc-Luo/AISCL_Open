@@ -77,11 +77,12 @@ GROUP_TABLES = {
         "event_sequence",
         "stage_summary",
         "document_update_operations",
+        "learning_design_applications",
         *INQUIRY_TABLE_SCHEMAS,
     ),
 }
 SCHEMAS = {
-    "groups": "case_id project_id group_code group_name group_condition ai_scaffold_mode process_scaffold_mode template_key",
+    "groups": "case_id project_id group_code group_name group_condition ai_scaffold_mode process_scaffold_mode template_key learning_design_revision learning_design_effective_at",
     "members": "case_id actor_id role display_name",
     "discussion": "case_id object_id actor_id actor_type occurred_at stage_id stage_label_zh experiment_version_id message_type event_type content",
     "documents": "case_id object_id actor_id occurred_at title text html reference_only",
@@ -93,6 +94,7 @@ SCHEMAS = {
     "resources": "case_id object_id actor_id occurred_at filename mime_type size archive_path",
     "event_sequence": "case_id sequence_index event_id event_source event_domain event_type actor_id actor_type occurred_at stage_id stage_label_zh experiment_version_id object_id search_id source_id result_rank result_count query_length revision_id snapshot_version change_index web_fallback_status",
     "document_update_operations": "case_id operation_id object_id actor_id occurred_at operation_type payload_size",
+    "learning_design_applications": "case_id design_revision previous_revision actor_id occurred_at source opening_context",
     "stage_summary": "case_id stage_id stage_label_zh events public_messages unique_student_actors",
     "group_counts": "case_id student_count " + " ".join(COUNTS.values()),
     "student_counts": "case_id actor_id display_name " + " ".join(COUNTS.values()),
@@ -747,6 +749,24 @@ def _participation(tables, case):
     ]
 
 
+def _design_applications(version, case, actor, bounds):
+    opening, included = None, []
+    for entry in version.get("learning_design_applications") or []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("effective_at"), datetime):
+            continue
+        occurred_at = ensure_aware_utc(entry["effective_at"])
+        row = {
+            "case_id": case, "design_revision": entry.get("revision"),
+            "previous_revision": entry.get("previous_revision"), "actor_id": actor(entry.get("actor_id")),
+            "occurred_at": occurred_at, "source": entry.get("source"), "opening_context": False,
+        }
+        if "$gte" in bounds and occurred_at < bounds["$gte"]:
+            opening = row
+        elif "$lt" not in bounds or occurred_at < bounds["$lt"]:
+            included.append(row)
+    return ([{**opening, "opening_context": True}] if opening else []) + included
+
+
 async def collect_teacher_export(
     course: Course,
     *,
@@ -795,7 +815,9 @@ async def collect_teacher_export(
         },
         "name group_code owner_id members.user_id"
         + (
-            " " + " ".join(f"experiment_version.{field}" for field in conditions)
+            " " + " ".join(f"experiment_version.{field}" for field in (
+                *conditions, "learning_design.revision", "learning_design_applications",
+            ))
             if profile == "research"
             else ""
         ),
@@ -840,6 +862,10 @@ async def collect_teacher_export(
         scope = {"project_id": project_id}
         tables = {table: [] for table in GROUP_TABLES[profile]}
         data["tables"][case] = tables
+        version = project.get("experiment_version") or {}
+        revision = (version.get("learning_design") or {}).get("revision")
+        applications = version.get("learning_design_applications") or []
+        latest = applications[-1] if applications else {}
         data["groups"].append(
             {
                 "case_id": case,
@@ -847,9 +873,11 @@ async def collect_teacher_export(
                 "group_code": project.get("group_code"),
                 "group_name": project.get("name"),
                 **{
-                    field: (project.get("experiment_version") or {}).get(field)
+                    field: version.get(field)
                     for field in conditions
                 },
+                "learning_design_revision": revision,
+                "learning_design_effective_at": latest.get("effective_at") if latest.get("revision") == revision else None,
             }
         )
         if "members" in tables:
@@ -890,6 +918,7 @@ async def collect_teacher_export(
                 prefix,
             )
         if profile == "research":
+            tables["learning_design_applications"] = _design_applications(version, case, actor, bounds)
             board_objects = await collect_inquiry_evidence(
                 tables, project_id, case, actor, bounds, _staged("stage_id", selected_stage),
                 lambda value: _stage_fields(_stage(value)),
@@ -1005,7 +1034,8 @@ def write_teacher_export(
         _write_csv(archive, "groups.csv", "groups", data["groups"])
         for case, tables in data["tables"].items():
             for table, rows in tables.items():
-                if table not in {"event_sequence", "stage_summary", "inquiry_checkpoints", "inquiry_objects", "inquiry_changes"}:
+                if table not in {"event_sequence", "stage_summary", "inquiry_checkpoints", "inquiry_objects", "inquiry_changes",
+                                 "learning_design_applications"}:
                     rows = _ordered(rows)
                 if table in {"resources", "submission_files"}:
                     rows = (
@@ -1021,7 +1051,7 @@ def write_teacher_export(
             _write_csv(archive, "course/resources.csv", "resources", rows)
             _write_csv(archive, "file_errors.csv", "file_errors", errors)
         manifest = {
-            "schema_version": 2 if profile == "research" else 1,
+            "schema_version": 3 if profile == "research" else 2,
             "profile": profile,
             "course_id": data["course_id"],
             "course_name": course.name,
@@ -1058,6 +1088,13 @@ def write_teacher_export(
             "not anonymization of public contributions. Counts cover exported records, not all platform activity.",
         }
         if profile == "research":
+            manifest["learning_design"] = (
+                "groups.csv shows the currently applied design and its last recorded activation, "
+                "not a reconstruction at the end of the date filter. An empty time means no recorded activation. "
+                "learning_design_applications.csv contains version changes, independent of the stage filter. "
+                "opening_context=true is the last recorded activation before the start date and is not an in-window event. "
+                "These are configuration changes, not student learning events; no prompts or credentials are exported."
+            )
             manifest["inquiry_board"] = {
                 "confirmed_changes": "Join inquiry_changes.event_id to event_sequence.event_id within case_id. "
                 "Read snapshot_version and change_index in that order; entries of one revision are atomic, "

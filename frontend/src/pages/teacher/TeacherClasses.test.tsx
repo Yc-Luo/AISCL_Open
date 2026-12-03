@@ -3,7 +3,6 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { afterEach, expect, it, vi } from 'vitest'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { courseService, type CourseAISettings, type DesignSnapshot } from '../../services/api/course'
-import { projectService } from '../../services/api/project'
 import ClassManagement from '../../components/features/teacher/classmanagement/ClassManagement'
 import TeacherClasses from './TeacherClasses'
 
@@ -16,10 +15,11 @@ vi.mock('../../services/api/course', () => ({
     getCourseAISettings: vi.fn(), updateCourseAISettings: vi.fn(),
     getCourseWebSearchPolicy: vi.fn(),
     getLearningDesign: vi.fn(), getLearningDesignModels: vi.fn(), saveLearningDesign: vi.fn(), applyLearningDesign: vi.fn(),
+    listLearningDesignGroups: vi.fn(), listLearningDesignRevisions: vi.fn(), getLearningDesignRevision: vi.fn(),
+    restoreLearningDesignRevision: vi.fn(),
     createCourse: vi.fn(), updateCourse: vi.fn(), getExperimentTemplates: vi.fn(),
   },
 }))
-vi.mock('../../services/api/project', () => ({ projectService: { getProjects: vi.fn() } }))
 vi.mock('./TeacherModelConnections', () => ({
   default: ({ onChanged }: { onChanged: () => void }) => <button type="button" onClick={onChanged}>更新连接</button>,
 }))
@@ -343,7 +343,7 @@ it('opens the learning design on demand, edits sparse snapshots and restores a r
   fireEvent.change(guidance, { target: { value: '提交小组问题。' } })
   expect(apply.disabled).toBe(true)
   fireEvent.click(apply)
-  expect(projectService.getProjects).not.toHaveBeenCalled()
+  expect(courseService.listLearningDesignGroups).not.toHaveBeenCalled()
 
   fireEvent.click(screen.getByRole('button', { name: '保存学习设计' }))
   await screen.findByText('班级学习设计已保存，现有小组未更改。')
@@ -355,9 +355,9 @@ it('opens the learning design on demand, edits sparse snapshots and restores a r
       { id: 'problem_construction', name: '', activity_guidance: '提交小组问题。' },
       existingDesign.stages[0],
     ],
-  })
+  }, 'r1')
   expect(apply.disabled).toBe(false)
-  expect(projectService.getProjects).not.toHaveBeenCalled()
+  expect(courseService.listLearningDesignGroups).not.toHaveBeenCalled()
   expect(courseService.applyLearningDesign).not.toHaveBeenCalled()
   expect(courseService.updateCourseAISettings).not.toHaveBeenCalled()
 })
@@ -395,7 +395,41 @@ it('saves class, built-in and custom model choices separately from the role JSON
   await screen.findByText('班级学习设计已保存，现有小组未更改。')
   expect(courseService.saveLearningDesign).toHaveBeenLastCalledWith('spring', {
     ...submitted, model_assignments: { default_model_id: 'connection-a', role_model_ids: {} },
-  })
+  }, 'r2')
+})
+
+it('compares a past course version, protects unsaved edits, and restores without applying to any group', async () => {
+  open('/spring?section=activity')
+  const old = { ...existingDesign, revision: 'old', orchestration_mode: 'single' } as const
+  vi.mocked(courseService.getLearningDesign).mockResolvedValue(existingDesign)
+  vi.mocked(courseService.listLearningDesignRevisions).mockResolvedValue({ revisions: [
+    { revision: 'r1', orchestration_mode: 'debate', published_at: '2026-11-30T02:00:00Z', restored_from: null },
+    { revision: 'old', orchestration_mode: 'single', published_at: null, restored_from: null },
+  ], next_skip: null })
+  vi.mocked(courseService.getLearningDesignRevision).mockResolvedValue(old)
+  vi.mocked(courseService.restoreLearningDesignRevision).mockResolvedValue({ ...old, revision: 'r2' })
+  fireEvent.click(await screen.findByRole('button', { name: '班级学习设计' }))
+  const history = await screen.findByRole('button', { name: '版本历史' })
+  expect(courseService.listLearningDesignRevisions).not.toHaveBeenCalled()
+  const guidance = screen.getByRole('textbox', { name: '问题构建活动指导' })
+  fireEvent.change(guidance, { target: { value: '还未保存' } })
+  fireEvent.click(history)
+  let dialog = within(await screen.findByRole('dialog', { name: '班级学习设计版本' }))
+  fireEvent.click(await dialog.findByRole('button', { name: '对比 old' }))
+  expect((await dialog.findByRole<HTMLButtonElement>('button', { name: '恢复为新版本' })).disabled).toBe(true)
+  fireEvent.keyDown(screen.getByRole('dialog', { name: '班级学习设计版本' }), { key: 'Escape', code: 'Escape' })
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.change(guidance, { target: { value: '' } })
+  fireEvent.click(history)
+  dialog = within(await screen.findByRole('dialog', { name: '班级学习设计版本' }))
+  fireEvent.click(await dialog.findByRole('button', { name: '对比 old' }))
+  fireEvent.click(await dialog.findByRole('button', { name: '恢复为新版本' }))
+  expect(courseService.restoreLearningDesignRevision).not.toHaveBeenCalled()
+  fireEvent.click(dialog.getByRole('button', { name: '确认恢复' }))
+  await screen.findByText('历史方案已恢复为新班级版本，现有小组未更改。')
+  expect(courseService.restoreLearningDesignRevision).toHaveBeenCalledWith('spring', 'old', 'r1')
+  expect(courseService.applyLearningDesign).not.toHaveBeenCalled()
+  expect(screen.getByRole<HTMLInputElement>('radio', { name: '单角色回应' }).checked).toBe(true)
 })
 
 it('refreshes after connection changes and requires an explicit change for unavailable choices', async () => {
@@ -467,16 +501,10 @@ it('requires a confirmed save and explicit confirmation before applying to one e
     .mockImplementation(async (_, design) => ({ ...design, revision: 'r2' }))
   vi.mocked(courseService.applyLearningDesign).mockRejectedValueOnce(new Error('apply failed'))
     .mockResolvedValueOnce({ project_id: 'target', revision: 'r2' })
-  type Group = Awaited<ReturnType<typeof projectService.getProjects>>['projects'][number]
-  const group = (id: string, overrides: Partial<Group> = {}): Group => ({
-    id, name: id, owner_id: 'me', members: [], progress: 0, course_id: 'spring',
-    is_template: false, is_archived: false, created_at: '', updated_at: '', ...overrides,
-  })
-  vi.mocked(projectService.getProjects).mockImplementation(async (_, skip) => ({
-    projects: skip ? [group('target', { name: '本班活动小组' })] : [
-      group('other', { course_id: 'fall' }), group('archived', { is_archived: true }), group('template', { is_template: true }),
-    ],
-    total: 4,
+  vi.mocked(courseService.listLearningDesignGroups).mockImplementation(async (_, skip) => ({
+    groups: skip ? [{ id: 'target', name: '本班活动小组', revision: 'old', effective_at: null }]
+      : [{ id: 'first', name: '先前小组', revision: null, effective_at: null }],
+    next_skip: skip ? null : 25,
   }))
 
   fireEvent.click(await screen.findByRole('button', { name: '班级学习设计' }))
@@ -492,14 +520,15 @@ it('requires a confirmed save and explicit confirmation before applying to one e
 
   const dialog = within(await screen.findByRole('dialog', { name: '应用学习设计到小组' }))
   const loadMore = await dialog.findByRole('button', { name: '加载更多小组' })
-  expect(dialog.getAllByRole('option').map(option => option.textContent)).toEqual(['请选择小组'])
+  expect(dialog.getAllByRole('option').map(option => option.textContent)).toEqual(['请选择小组', '先前小组'])
   fireEvent.click(loadMore)
   await dialog.findByRole('option', { name: '本班活动小组' })
-  expect(projectService.getProjects).toHaveBeenNthCalledWith(1, false, 0)
-  expect(projectService.getProjects).toHaveBeenNthCalledWith(2, false, 3)
+  expect(courseService.listLearningDesignGroups).toHaveBeenNthCalledWith(1, 'spring', 0)
+  expect(courseService.listLearningDesignGroups).toHaveBeenNthCalledWith(2, 'spring', 25)
   const confirm = dialog.getByRole<HTMLButtonElement>('button', { name: '确认应用' })
   expect(confirm.disabled).toBe(true)
   fireEvent.change(dialog.getByLabelText('本班小组'), { target: { value: 'target' } })
+  expect(dialog.getByText('当前使用 old · 生效时间未记录')).toBeTruthy()
   expect(courseService.applyLearningDesign).not.toHaveBeenCalled()
   fireEvent.click(confirm)
   await dialog.findByText(/未能确认应用学习设计/)
@@ -507,7 +536,7 @@ it('requires a confirmed save and explicit confirmation before applying to one e
   await screen.findByText('已将学习设计应用到「本班活动小组」（版本：r2）。')
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(courseService.applyLearningDesign).toHaveBeenCalledTimes(2)
-  expect(courseService.applyLearningDesign).toHaveBeenCalledWith('spring', 'target')
+  expect(courseService.applyLearningDesign).toHaveBeenCalledWith('spring', 'target', 'r2')
   expect(courseService.saveLearningDesign).toHaveBeenCalledTimes(2)
 })
 
@@ -573,10 +602,10 @@ it('saves custom roles in order, reloads them, and saves removal without applyin
   await screen.findByText('班级学习设计已保存，现有小组未更改。')
   expect(courseService.saveLearningDesign).toHaveBeenLastCalledWith('spring', {
     ...submitted, roles: [...submitted.roles.slice(0, 4), second],
-  })
+  }, 'r2')
   expect(apply.disabled).toBe(false)
   expect(courseService.applyLearningDesign).not.toHaveBeenCalled()
-  expect(projectService.getProjects).not.toHaveBeenCalled()
+  expect(courseService.listLearningDesignGroups).not.toHaveBeenCalled()
   expect(courseService.updateCourseAISettings).not.toHaveBeenCalled()
 })
 

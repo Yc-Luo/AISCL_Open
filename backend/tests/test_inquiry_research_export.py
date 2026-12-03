@@ -14,7 +14,7 @@ from fastapi import FastAPI, Header
 from httpx import ASGITransport, AsyncClient
 from motor.motor_asyncio import AsyncIOMotorClient
 
-from app.api.v1 import course_exports, inquiry
+from app.api.v1 import course_exports, courses, inquiry
 from app.repositories.ai_conversation import AIConversation
 from app.repositories.ai_message import AIMessage
 from app.repositories.chat_log import ChatLog
@@ -72,11 +72,21 @@ async def test_teacher_and_admin_download_the_same_public_group_research(monkeyp
 
         app = FastAPI()
         app.include_router(inquiry.router, prefix="/api/v1")
+        app.include_router(courses.router, prefix="/api/v1")
         app.include_router(course_exports.router, prefix="/api/v1")
         app.dependency_overrides[inquiry.get_current_user] = current_actor
         monkeypatch.setattr(teacher_course_exports, "EXPORT_DIR", tmp_path)
         monkeypatch.setattr(teacher_course_export_archive.mongodb, "get_database", lambda: db)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            design_url = f"/api/v1/courses/{course.id}/learning-design"
+            design = await client.put(design_url, json={
+                "roles": [{"id": "feedback_prompter", "enabled": True, "prompt": "PRIVATE_RESEARCH_PROMPT"}],
+                "orchestration_mode": "single", "stages": [],
+            })
+            assert design.status_code == 200, design.text
+            revision = design.json()["design"]["revision"]
+            applied = await client.post(f"{design_url}/projects/{group.id}", params={"expected_revision": revision})
+            assert applied.status_code == 200, applied.text
             board_endpoint = f"/api/v1/inquiry/projects/{group.id}/board"
             for mutation_id, batch in [
                 ("add", [
@@ -121,15 +131,21 @@ async def test_teacher_and_admin_download_the_same_public_group_research(monkeyp
         assert tables == csv_files(downloads[1])
         payload = b"".join(tables.values())
         assert b"PUBLIC_GROUP_DISCUSSION" in payload and b"PUBLIC_GROUP_DOCUMENT" in payload
-        for private_marker in (b"PRIVATE_STUDENT_DOCUMENT", b"PRIVATE_AI_DIALOGUE", b"RAW_HEARTBEAT", b"UNSELECTED_GROUP_DISCUSSION"):
+        for private_marker in (b"PRIVATE_STUDENT_DOCUMENT", b"PRIVATE_AI_DIALOGUE", b"RAW_HEARTBEAT",
+                               b"UNSELECTED_GROUP_DISCUSSION", b"PRIVATE_RESEARCH_PROMPT"):
             assert private_marker not in payload
 
         with zipfile.ZipFile(io.BytesIO(downloads[0])) as result:
             def read(path):
                 return list(csv.DictReader(io.StringIO(result.read(path).decode("utf-8-sig"))))
 
-            case = read("groups.csv")[0]["case_id"]
+            exported_group = read("groups.csv")[0]
+            case = exported_group["case_id"]
             prefix = f"groups/{case}"
+            activations = read(f"{prefix}/learning_design_applications.csv")
+            assert len(activations) == 1 and activations[0]["source"] == "applied"
+            assert exported_group["learning_design_revision"] == activations[0]["design_revision"] == revision
+            assert exported_group["learning_design_effective_at"] == activations[0]["occurred_at"]
             rows = read(f"{prefix}/inquiry_objects.csv")
             changes = read(f"{prefix}/inquiry_changes.csv")
             before_and_after = [{row["object_id"]: row["content"] for row in rows if row["checkpoint"] == checkpoint}

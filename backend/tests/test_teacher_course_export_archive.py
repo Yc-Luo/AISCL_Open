@@ -67,8 +67,12 @@ def _project(row, fields):
             result[key] = value
         elif isinstance(value, list):
             result[key] = [{child: item[child]} for item in value if child in item]
-        elif isinstance(value, dict) and child in value:
-            result.setdefault(key, {})[child] = value[child]
+        elif isinstance(value, dict) and _value(value, child) is not None:
+            destination = result.setdefault(key, {})
+            parts = child.split(".")
+            for part in parts[:-1]:
+                destination = destination.setdefault(part, {})
+            destination[parts[-1]] = _value(value, child)
     return result
 
 
@@ -576,7 +580,7 @@ async def test_board_export_replays_confirmed_changes_and_keeps_observations_sep
         tables = {name: _csv(archive, f"groups/{case}/{name}.csv") for name in (
             "inquiry_checkpoints", "inquiry_objects", "inquiry_changes", "event_sequence", "inquiry_observations", "knowledge",
         )}
-        assert json.loads(archive.read("manifest.json"))["schema_version"] == 2
+        assert json.loads(archive.read("manifest.json"))["schema_version"] == 3
         assert [row["revision_id"] for row in tables["inquiry_checkpoints"]] == [f"inquiry:{opening}", f"inquiry:{closing}"]
         changes = tables["inquiry_changes"]
         assert [(row["object_id"], row["action"]) for row in changes] == [
@@ -606,6 +610,37 @@ async def test_board_export_replays_confirmed_changes_and_keeps_observations_sep
     # Only the two checkpoint queries need the blob; history uses a separate delta projection.
     blobs = [fields for model, _, fields in store.calls if model is builder.InquirySnapshot and "data" in fields]
     assert len(blobs) == 2
+
+
+async def test_design_application_timeline_preserves_opening_and_excludes_prompts(store, classroom, tmp_path):
+    teacher = classroom.course.teacher_id
+    store.records[builder.Project][0]["experiment_version"].update({
+        "learning_design": {"revision": "after-window", "roles": ["PRIVATE_DESIGN_PROMPT"]},
+        "learning_design_applications": [
+            {"revision": "past", "effective_at": START - timedelta(days=2), "source": "inherited", "actor_id": teacher},
+            {"revision": "opening", "effective_at": START - timedelta(days=1), "source": "applied", "actor_id": teacher},
+            {"revision": "in-window", "previous_revision": "opening", "effective_at": START,
+             "source": "applied", "actor_id": teacher, "prompt": "PRIVATE_APPLICATION_FIELD"},
+            {"revision": "after-window", "effective_at": END, "source": "applied", "actor_id": teacher},
+        ],
+    })
+    data = await collect(classroom, "research", from_date=DAY, through_date=DAY, stage_id="meaning_exploration")
+    path = tmp_path / "design.zip"
+    builder.write_teacher_export(str(path), classroom.course, data, profile="research", include_files=False)
+    with zipfile.ZipFile(path) as archive:
+        group = _csv(archive, "groups.csv")[0]
+        prefix = f"groups/{group['case_id']}"
+        assert group["learning_design_revision"] == "after-window"
+        assert group["learning_design_effective_at"].endswith("Z")
+        rows = _csv(archive, f"{prefix}/learning_design_applications.csv")
+        assert [(row["design_revision"], row["opening_context"].lower()) for row in rows] == [
+            ("opening", "true"), ("in-window", "false"),
+        ]
+        assert rows[1]["previous_revision"] == "opening"
+        assert rows[1]["actor_id"] != teacher
+        assert _csv(archive, f"{prefix}/event_sequence.csv") == []
+        for name in archive.namelist():
+            assert b"PRIVATE_" not in archive.read(name)
 
 
 async def test_unreadable_legacy_checkpoint_does_not_fail_research_export(store, classroom):

@@ -124,13 +124,32 @@ class ProjectService:
 
     @staticmethod
     async def apply_course_learning_design(
-        course: Course, project_id: PydanticObjectId, snapshot: DesignSnapshot,
+        course: Course, project_id: PydanticObjectId, snapshot: DesignSnapshot, applied_by: str,
     ) -> bool:
         """Apply only the saved design, without rewriting the group's policies or progress."""
         now = datetime.utcnow()
         updates: list[dict[str, Any] | str] = [
             "$experiment_version",
             {"$literal": {"learning_design": snapshot.model_dump(), "updated_at": now}},
+            {"learning_design_applications": {
+                "$cond": [
+                    {"$and": [
+                        {"$eq": ["$experiment_version.learning_design.revision", snapshot.revision]},
+                        {"$gt": [{"$size": {"$ifNull": ["$experiment_version.learning_design_applications", []]}}, 0]},
+                    ]},
+                    "$experiment_version.learning_design_applications",
+                    {"$concatArrays": [
+                        {"$ifNull": ["$experiment_version.learning_design_applications", []]},
+                        [{
+                            "revision": snapshot.revision,
+                            "previous_revision": {"$ifNull": ["$experiment_version.learning_design.revision", None]},
+                            "effective_at": "$$NOW",
+                            "source": "applied",
+                            "actor_id": applied_by,
+                        }],
+                    ]},
+                ],
+            }},
         ]
         if snapshot.has_stage_overrides():
             stages = list(research_config_service.CURRENT_STAGE_SEQUENCE)
@@ -216,6 +235,10 @@ class ProjectService:
             snapshot = course.learning_design
             version = project.experiment_version or ProjectService.build_default_experiment_version(str(project.id))
             version["learning_design"] = snapshot.model_dump()
+            version["learning_design_applications"] = [{
+                "revision": snapshot.revision, "previous_revision": None,
+                "effective_at": datetime.utcnow(), "source": "inherited", "actor_id": owner_id,
+            }]
             if snapshot.has_stage_overrides() and not version.get("stage_sequence"):
                 stages = list(research_config_service.CURRENT_STAGE_SEQUENCE)
                 version["stage_sequence"] = stages

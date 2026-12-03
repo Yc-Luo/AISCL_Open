@@ -37,6 +37,7 @@ class MongoDB:
         from app.repositories.activity_log import ActivityLog
         from app.repositories.research_event import ResearchEvent
         from app.repositories.course import Course
+        from app.repositories.course_design_revision import CourseDesignRevision
         from app.repositories.document import Document, DocumentVersion
         from app.repositories.doc_comment import DocComment
         from app.repositories.analytics_daily_stats import AnalyticsDailyStats
@@ -74,6 +75,7 @@ class MongoDB:
                 ActivityLog,
                 ResearchEvent,
                 Course,
+                CourseDesignRevision,
                 Document,
                 DocumentVersion,
                 DocComment,

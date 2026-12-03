@@ -10,7 +10,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pymongo.errors import DuplicateKeyError
 
 from app.api.v1.auth import get_current_user
+from app.core.datetime_utils import utc_isoformat
 from app.repositories.course import Course
+from app.repositories.course_design_revision import CourseDesignRevision
 from app.repositories.project import Project
 from app.repositories.user import User
 from app.core.schemas.course import (
@@ -31,10 +33,14 @@ from app.core.schemas.learning_design import (
     ApplyLearningDesignResponse,
     DesignSnapshot,
     LearningDesign,
+    LearningDesignGroup,
+    LearningDesignGroupsResponse,
+    LearningDesignHistoryResponse,
     LearningDesignModelsResponse,
     LearningDesignResponse,
 )
 from app.core.student_number import normalize_student_number
+from app.services.course_learning_design_history import current_revision, find_revision, publish_design, revision_info
 from app.services.course_model_service import (
     CourseModelUnavailable,
     list_course_model_choices,
@@ -381,18 +387,98 @@ async def get_course_learning_design_models(
 async def update_course_learning_design(
     design: LearningDesign,
     course: Course = Depends(_get_course_for_ai_configuration),
+    expected_revision: str | None = Query(default=None, max_length=80),
 ) -> LearningDesignResponse:
+    _check_design_revision(course, expected_revision)
     try:
         await validate_course_model_assignments(course, design.model_assignments)
     except CourseModelUnavailable as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     snapshot = DesignSnapshot.from_design(design)
-    result = await Course.find_one({"_id": course.id}).set(
-        {"learning_design": snapshot.model_dump(), "updated_at": datetime.utcnow()},
-    )
-    if not result.matched_count:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found")
+    if not await publish_design(course, snapshot):
+        raise HTTPException(status_code=409, detail="Learning design has changed; reload the course")
     return LearningDesignResponse(design=snapshot)
+
+
+def _check_design_revision(course: Course, expected_revision: str | None) -> None:
+    if expected_revision is not None and (expected_revision or None) != current_revision(course):
+        raise HTTPException(status_code=409, detail="Learning design has changed; reload the course")
+
+
+@router.get("/{course_id}/learning-design/revisions", response_model=LearningDesignHistoryResponse)
+async def list_course_design_revisions(
+    course: Course = Depends(_get_course_for_ai_configuration),
+    skip: int = Query(default=0, ge=0),
+) -> LearningDesignHistoryResponse:
+    page_size = 12
+    archive = await CourseDesignRevision.find({
+        "course_id": str(course.id), "design.revision": {"$ne": current_revision(course)},
+    }).sort("-published_at", "-_id").skip(skip).limit(page_size + 1).to_list()
+    revisions = [
+        revision_info(row.design, row.published_at, row.restored_from) for row in archive[:page_size]
+    ]
+    if not skip and course.learning_design:
+        revisions.insert(0, revision_info(
+            course.learning_design, course.learning_design_published_at, course.learning_design_restored_from,
+        ))
+    return LearningDesignHistoryResponse(
+        revisions=revisions, next_skip=skip + page_size if len(archive) > page_size else None,
+    )
+
+
+@router.get("/{course_id}/learning-design/revisions/{revision}", response_model=LearningDesignResponse)
+async def get_course_design_revision(
+    revision: str, course: Course = Depends(_get_course_for_ai_configuration),
+) -> LearningDesignResponse:
+    snapshot = await find_revision(course, revision)
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="Learning design revision not found")
+    return LearningDesignResponse(design=snapshot)
+
+
+@router.post("/{course_id}/learning-design/revisions/{revision}/restore", response_model=LearningDesignResponse)
+async def restore_course_design_revision(
+    revision: str,
+    expected_revision: str = Query(max_length=80),
+    course: Course = Depends(_get_course_for_ai_configuration),
+) -> LearningDesignResponse:
+    _check_design_revision(course, expected_revision)
+    if revision == current_revision(course):
+        raise HTTPException(status_code=409, detail="Learning design revision is already current")
+    snapshot = await find_revision(course, revision)
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="Learning design revision not found")
+    try:
+        await validate_course_model_assignments(course, snapshot.model_assignments)
+    except CourseModelUnavailable as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    restored = DesignSnapshot.from_design(snapshot)
+    if not await publish_design(course, restored, restored_from=revision):
+        raise HTTPException(status_code=409, detail="Learning design has changed; reload the course")
+    return LearningDesignResponse(design=restored)
+
+
+@router.get("/{course_id}/learning-design/groups", response_model=LearningDesignGroupsResponse)
+async def list_course_design_groups(
+    course: Course = Depends(_get_course_for_ai_configuration),
+    skip: int = Query(default=0, ge=0),
+) -> LearningDesignGroupsResponse:
+    page_size = 25
+    rows = await Project.get_motor_collection().find(
+        {"course_id": str(course.id), "is_template": {"$ne": True}, "is_archived": {"$ne": True}},
+        {"name": 1, "experiment_version.learning_design.revision": 1,
+         "experiment_version.learning_design_applications": {"$slice": -1}},
+    ).sort([("name", 1), ("_id", 1)]).skip(skip).limit(page_size + 1).to_list(length=page_size + 1)
+    groups = []
+    for row in rows[:page_size]:
+        version = row.get("experiment_version") or {}
+        revision = (version.get("learning_design") or {}).get("revision")
+        last = next(iter(version.get("learning_design_applications") or []), {})
+        groups.append(LearningDesignGroup(
+            id=str(row["_id"]), name=row["name"], revision=revision,
+            effective_at=utc_isoformat(last.get("effective_at")) if last.get("revision") == revision else None,
+        ))
+    return LearningDesignGroupsResponse(groups=groups, next_skip=skip + page_size if len(rows) > page_size else None)
 
 
 @router.post(
@@ -402,7 +488,10 @@ async def update_course_learning_design(
 async def apply_course_learning_design(
     project_id: PydanticObjectId,
     course: Course = Depends(_get_course_for_ai_configuration),
+    current_user: User = Depends(get_current_user),
+    expected_revision: str | None = Query(default=None, max_length=80),
 ) -> ApplyLearningDesignResponse:
+    _check_design_revision(course, expected_revision)
     snapshot = course.learning_design
     if snapshot is None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No saved learning design")
@@ -410,7 +499,7 @@ async def apply_course_learning_design(
         await validate_course_model_assignments(course, snapshot.model_assignments)
     except CourseModelUnavailable as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    if not await project_service.apply_course_learning_design(course, project_id, snapshot):
+    if not await project_service.apply_course_learning_design(course, project_id, snapshot, str(current_user.id)):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active course group not found")
     return ApplyLearningDesignResponse(project_id=str(project_id), revision=snapshot.revision)
 

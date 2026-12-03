@@ -154,6 +154,30 @@ class LearningDesignResponse(BaseModel):
     design: DesignSnapshot | None
 
 
+class DesignRevisionInfo(BaseModel):
+    revision: str
+    published_at: str | None
+    restored_from: str | None
+    orchestration_mode: Literal["adaptive", "single", "parallel", "debate", "pipeline"]
+
+
+class LearningDesignHistoryResponse(BaseModel):
+    revisions: list[DesignRevisionInfo]
+    next_skip: int | None
+
+
+class LearningDesignGroup(BaseModel):
+    id: str
+    name: str
+    revision: str | None
+    effective_at: str | None
+
+
+class LearningDesignGroupsResponse(BaseModel):
+    groups: list[LearningDesignGroup]
+    next_skip: int | None
+
+
 class LearningDesignModel(BaseModel):
     id: str
     name: str

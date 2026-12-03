@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import api from './client'
 import { courseService, type LearningDesign } from './course'
 
-vi.mock('./client', () => ({ default: { get: vi.fn(), put: vi.fn() } }))
+vi.mock('./client', () => ({ default: { get: vi.fn(), put: vi.fn(), post: vi.fn() } }))
 
 afterEach(() => { vi.clearAllMocks() })
 
@@ -21,8 +21,18 @@ it('preserves the distinction between omitted assignments and an explicit clear 
   const saved = { ...design, revision: 'r1', model_assignments: null }
   vi.mocked(api.put).mockResolvedValue({ data: { design: saved } })
 
-  await expect(courseService.saveLearningDesign('class/one', design)).resolves.toEqual(saved)
-  await courseService.saveLearningDesign('class/one', clear)
-  expect(api.put).toHaveBeenNthCalledWith(1, '/courses/class%2Fone/learning-design', design)
-  expect(api.put).toHaveBeenNthCalledWith(2, '/courses/class%2Fone/learning-design', clear)
+  await expect(courseService.saveLearningDesign('class/one', design, null)).resolves.toEqual(saved)
+  await courseService.saveLearningDesign('class/one', clear, 'r1')
+  expect(api.put).toHaveBeenNthCalledWith(1, '/courses/class%2Fone/learning-design', design, { params: { expected_revision: '' } })
+  expect(api.put).toHaveBeenNthCalledWith(2, '/courses/class%2Fone/learning-design', clear, { params: { expected_revision: 'r1' } })
+})
+
+it('sends the reviewed current revision when applying or restoring', async () => {
+  vi.mocked(api.post).mockResolvedValue({ data: { design: { revision: 'latest' } } })
+  await courseService.applyLearningDesign('class/one', 'group/two', 'current')
+  await courseService.restoreLearningDesignRevision('class/one', 'previous', 'current')
+  expect(api.post).toHaveBeenNthCalledWith(1, '/courses/class%2Fone/learning-design/projects/group%2Ftwo', undefined,
+    { params: { expected_revision: 'current' } })
+  expect(api.post).toHaveBeenNthCalledWith(2, '/courses/class%2Fone/learning-design/revisions/previous/restore', undefined,
+    { params: { expected_revision: 'current' } })
 })
